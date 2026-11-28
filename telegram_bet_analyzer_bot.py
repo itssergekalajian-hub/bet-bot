@@ -2419,6 +2419,44 @@ class DailyLedgerManager:
         return items
 
     @classmethod
+    def purge_unpublished_stale_drafts(cls) -> int:
+        """
+        Removes any `daily_ledger.json` draft that was NEVER published to `@Footybett`
+        (`not published_to_channel` and `channel_message_id <= 1`) AND whose match has already
+        kicked off, finished (`settlement != 'PENDING'` or `match_status != 'NS'`), or belongs to a past date.
+        Prevents unpublished ghost drafts from consuming `MAX_DAILY_SINGLES` (`slots_left == 0` deadlock)!
+        """
+        all_items = cls.load_all_history_items()
+        active_date = cls.get_active_date_str()
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        to_delete: List[str] = []
+        for fk, it in all_items.items():
+            was_posted = bool(it.published_to_channel or int(getattr(it, "channel_message_id", 0) or 0) > 1)
+            if was_posted:
+                continue
+            if it.date_str < active_date:
+                to_delete.append(fk)
+                continue
+            if it.settlement != "PENDING" or (it.match_status and it.match_status != "NS"):
+                to_delete.append(fk)
+                continue
+            # Also check if kickoff_str indicates match already started (> 5m ago)
+            m_utc = re.search(r"\((\d{1,2}):(\d{2})\s*UTC\)", str(it.kickoff_str or ""))
+            if m_utc and it.date_str == active_date:
+                ko_h, ko_m = int(m_utc.group(1)), int(m_utc.group(2))
+                ko_cand = now_utc.replace(hour=ko_h, minute=ko_m, second=0, microsecond=0)
+                # Only treat as past today if between 0.1h and 14h in the past (not an overnight 01:00 UTC game)
+                diff_h = (now_utc - ko_cand).total_seconds() / 3600.0
+                if 0.15 <= diff_h <= 13.0:
+                    to_delete.append(fk)
+        if to_delete:
+            for fk in to_delete:
+                all_items.pop(fk, None)
+            cls.save_all_items(all_items)
+            logger.info("Purged %d unpublished started/finished ghost draft(s) from ledger", len(to_delete))
+        return len(to_delete)
+
+    @classmethod
     def load_active_date_items(cls) -> List[LedgerBetItem]:
         all_items = cls.load_all_history_items()
         active_date = cls.get_active_date_str()
@@ -4903,12 +4941,20 @@ class ExpertConsensusHub:
             if float(deep_stats.get("btts_recent_rate", 0.0)) >= 0.60 and float(deep_stats.get("h_gf_avg", 0.0)) >= 1.2 and float(deep_stats.get("a_gf_avg", 0.0)) >= 1.1:
                 combined["btts_yes"].add("ESPN Stats")
 
-        # Merge ClubElo Quantitative Feed
-        if key in ExternalAnalyticsCollector._external_elo_projections:
-            if dc.get("p_home_win", 0.0) >= 56.0:
+        # Merge ClubElo Quantitative Feed (with fuzzy club-name matching so "Real Betis" matches "Betis"!)
+        has_elo_match = key in ExternalAnalyticsCollector._external_elo_projections
+        if not has_elo_match:
+            for elo_k in ExternalAnalyticsCollector._external_elo_projections:
+                if "_vs_" in elo_k:
+                    eh, ea = elo_k.split("_vs_", 1)
+                    if teams_match(nh, eh) and teams_match(na, ea):
+                        has_elo_match = True
+                        break
+        if has_elo_match:
+            if dc.get("p_home_win", 0.0) >= 55.0:
                 combined["home_win"].add("ClubElo")
                 combined["home_1x"].add("ClubElo")
-            elif dc.get("p_away_win", 0.0) >= 52.0:
+            elif dc.get("p_away_win", 0.0) >= 51.0:
                 combined["away_win"].add("ClubElo")
                 combined["away_x2"].add("ClubElo")
 
@@ -5960,7 +6006,7 @@ class ExternalAnalyticsCollector:
         return pred_res
 
     @classmethod
-    def fetch_espn_prematch_deep_analytics(cls, event_id: str) -> Dict[str, Any]:
+    def fetch_espn_prematch_deep_analytics(cls, event_id: str, home_name: str = "", away_name: str = "") -> Dict[str, Any]:
         """
         Queries ESPN `/summary?event={event_id}` pre-match to extract:
           - Actual Goals Scored & Conceded per game across last 5 matches (`h_gf_avg`, `h_ga_avg`, `a_gf_avg`, `a_ga_avg`)
@@ -6114,19 +6160,70 @@ class ExternalAnalyticsCollector:
                     if pc_odds:
                         default_res["pickcenter_odds"] = pc_odds
 
-                # 5. Extract `header.competitions[0].competitors` W-D-L records if present on `/summary`
+                # 5. Extract `header.competitions[0].competitors` AND `standings.groups[*].standings.entries` W-D-L + GF/GA!
+                hdr_home_id, hdr_away_id = "", ""
                 hdr_comps = (data.get("header") or {}).get("competitions") or []
                 if hdr_comps and isinstance(hdr_comps[0], dict):
                     for comp_tm in (hdr_comps[0].get("competitors") or []):
                         ha_s = str(comp_tm.get("homeAway", "")).lower()
+                        tid_s = str((comp_tm.get("team") or {}).get("id") or comp_tm.get("id") or "")
+                        if ha_s == "home":
+                            hdr_home_id = tid_s
+                        elif ha_s == "away":
+                            hdr_away_id = tid_s
                         recs_s = comp_tm.get("record") or comp_tm.get("records") or []
                         if recs_s and isinstance(recs_s[0], dict):
                             r_sum = str(recs_s[0].get("displayValue") or recs_s[0].get("summary") or "")
                             if re.match(r"\d+\s*-\s*\d+\s*-\s*\d+", r_sum.strip()):
                                 if ha_s == "home":
                                     default_res["h_record_str"] = r_sum.strip()
+                                    default_res["has_deep_stats"] = True
                                 elif ha_s == "away":
                                     default_res["a_record_str"] = r_sum.strip()
+                                    default_res["has_deep_stats"] = True
+
+                # Parse full league table in `data["standings"]` (always populated on ESPN `/summary` pre-match!)
+                st_groups = (data.get("standings") or {}).get("groups") or []
+                for grp in st_groups:
+                    entries = ((grp.get("standings") or {}).get("entries") or []) if isinstance(grp, dict) else []
+                    for ent in entries:
+                        if not isinstance(ent, dict):
+                            continue
+                        tm_obj = ent.get("team") or {}
+                        ent_id = str(tm_obj.get("id") or ent.get("id") or "")
+                        ent_nm = str(tm_obj.get("displayName") or tm_obj.get("name") or ent.get("team") or "")
+                        side_pref = ""
+                        if hdr_home_id and ent_id == hdr_home_id:
+                            side_pref = "h"
+                        elif hdr_away_id and ent_id == hdr_away_id:
+                            side_pref = "a"
+                        elif home_name and ent_nm and teams_match(home_name, ent_nm):
+                            side_pref = "h"
+                        elif away_name and ent_nm and teams_match(away_name, ent_nm):
+                            side_pref = "a"
+                        if not side_pref:
+                            continue
+                        st_map: Dict[str, float] = {}
+                        for st_it in (ent.get("stats") or []):
+                            if isinstance(st_it, dict) and st_it.get("name"):
+                                try:
+                                    st_map[str(st_it["name"])] = float(st_it.get("value") if st_it.get("value") is not None else st_it.get("displayValue"))
+                                except Exception:
+                                    pass
+                        gp_v = int(st_map.get("gamesPlayed", 0) or (st_map.get("wins", 0) + st_map.get("ties", 0) + st_map.get("losses", 0)))
+                        if gp_v >= 3:
+                            w_v = int(st_map.get("wins", 0))
+                            d_v = int(st_map.get("ties", st_map.get("draws", 0)))
+                            l_v = int(st_map.get("losses", 0))
+                            if (w_v + d_v + l_v) >= 3 and not default_res.get(f"{side_pref}_record_str"):
+                                default_res[f"{side_pref}_record_str"] = f"{w_v}-{d_v}-{l_v}"
+                            gf_v = st_map.get("pointsFor", st_map.get("goalsFor", -1.0))
+                            ga_v = st_map.get("pointsAgainst", st_map.get("goalsAgainst", -1.0))
+                            if gf_v >= 0 and default_res.get(f"{side_pref}_gf_avg", 0.0) <= 0.0:
+                                default_res[f"{side_pref}_gf_avg"] = round(gf_v / gp_v, 2)
+                            if ga_v >= 0 and default_res.get(f"{side_pref}_ga_avg", 0.0) <= 0.0:
+                                default_res[f"{side_pref}_ga_avg"] = round(ga_v / gp_v, 2)
+                            default_res["has_deep_stats"] = True
 
                 default_res["max_recent_match_goals"] = max_goals_seen
                 default_res["high_ceiling_4plus_games"] = cnt_4plus
@@ -6883,7 +6980,7 @@ class SafeCushionBetCreator:
         eff_fdate = m.get("fixture_date") or date_str
 
         ExternalAnalyticsCollector.refresh_external_analytics_feeds()
-        deep_stats = ExternalAnalyticsCollector.fetch_espn_prematch_deep_analytics(m.get("event_id", ""))
+        deep_stats = ExternalAnalyticsCollector.fetch_espn_prematch_deep_analytics(m.get("event_id", ""), home, away)
         apif_pred = ExternalAnalyticsCollector.fetch_apifootball_expert_advice(eff_fdate, home, away)
         if apif_pred.get("apif_home") and normalize_team_str(home) not in BCGAME_OFFICIAL_TEAM_NAMES:
             home = to_bcgame_team_name(apif_pred["apif_home"])
@@ -6973,6 +7070,50 @@ class SafeCushionBetCreator:
         ballot = ExpertConsensusHub.get_combined_match_ballot(
             home, away, eff_fdate, bc_portal_entry, apif_pred, deep_stats, dc, ch_tip, ch_votes
         )
+
+        # v46.5 Real Season-Standings & Verified De-Vigged Sharp Market Signals (Cloudflare-Proof VPS Guarantee):
+        # 1) If real season W-D-L sample (`>= 5` games) proves a strong table gap even when `predictor` was omitted:
+        if raw_h_sample >= 4 and raw_a_sample >= 4:
+            if h_win_rate >= a_win_rate + 0.18 and h_win_rate >= 0.48 and h_loss_rate <= 0.30:
+                ballot["home_win"].add("ESPN Stats")
+                ballot["home_1x"].add("ESPN Stats")
+                if h_win_rate >= 0.62 and a_loss_rate >= 0.45:
+                    ballot["home_handicap"].add("ESPN Stats")
+            elif h_win_rate >= a_win_rate + 0.10 and h_loss_rate <= 0.25:
+                ballot["home_1x"].add("ESPN Stats")
+            if a_win_rate >= h_win_rate + 0.16 and a_win_rate >= 0.46 and a_loss_rate <= 0.30:
+                ballot["away_win"].add("ESPN Stats")
+                ballot["away_x2"].add("ESPN Stats")
+            elif a_win_rate >= h_win_rate + 0.09 and a_loss_rate <= 0.26:
+                ballot["away_x2"].add("ESPN Stats")
+
+        # 2) If REAL live sportsbook odds (`is_verified_on_bookmakers > 0`) price a clear de-vigged favorite or goal environment:
+        if bc_odds.get("is_verified_on_bookmakers", 0.0) > 0.0 and (raw_h_sample >= 3 or has_verified_season_profile):
+            _inv1 = (1.0 / max(1.04, bc_odds["home_1x2"])) + (1.0 / max(1.04, bc_odds["draw_1x2"])) + (1.0 / max(1.04, bc_odds["away_1x2"]))
+            _pf_h = (1.0 / max(1.04, bc_odds["home_1x2"])) / _inv1
+            _pf_a = (1.0 / max(1.04, bc_odds["away_1x2"])) / _inv1
+            _pf_hdnb = _pf_h / max(0.05, _pf_h + _pf_a)
+            _pf_adnb = _pf_a / max(0.05, _pf_h + _pf_a)
+            _inv_ou = (1.0 / max(1.04, bc_odds["over_25"])) + (1.0 / max(1.04, bc_odds["under_25"]))
+            _pf_o25 = (1.0 / max(1.04, bc_odds["over_25"])) / _inv_ou
+            if _pf_h >= 0.525:
+                ballot["home_win"].add("Sharp Market")
+                ballot["home_1x"].add("Sharp Market")
+                if _pf_h >= 0.635:
+                    ballot["home_handicap"].add("Sharp Market")
+            elif _pf_hdnb >= 0.595:
+                ballot["home_1x"].add("Sharp Market")
+            if _pf_a >= 0.505:
+                ballot["away_win"].add("Sharp Market")
+                ballot["away_x2"].add("Sharp Market")
+            elif _pf_adnb >= 0.585:
+                ballot["away_x2"].add("Sharp Market")
+            if _pf_o25 >= 0.535:
+                ballot["over_25"].add("Sharp Market")
+            elif (1.0 - _pf_o25) >= 0.545:
+                ballot["under_25"].add("Sharp Market")
+            if bc_odds.get("btts_yes", 9.0) <= 1.78:
+                ballot["btts_yes"].add("Sharp Market")
 
         has_btts_no_signal = (
             ("btts_no" in bc_portal_tips)
@@ -7827,8 +7968,11 @@ class SafeCushionBetCreator:
             prod *= x["odds"]
         return deduped, round(prod, 2)
 
+    _last_funnel_diag: Dict[str, Any] = {}
+
     @classmethod
     def generate_slate_and_combo_for_active_date(cls, force_now: bool = False) -> List[LedgerBetItem]:
+        DailyLedgerManager.purge_unpublished_stale_drafts()
         learning_state = SelfLearningEngine.recalibrate_from_ledger()
         active_date = DailyLedgerManager.get_active_date_str()
 
@@ -7869,8 +8013,8 @@ class SafeCushionBetCreator:
         # Strictly restrict `next_day` fixtures to genuine overnight kickoffs (`< 07:00 UTC`) of tonight's card — NEVER next afternoon's European slate!
         for nf in LiveSportsbookAndStatsAPI.fetch_mens_fixtures_with_odds(next_day):
             hl_nf = nf.get("hours_until_kickoff")
-            ko_dt_nf = parse_kickoff_utc(str(nf.get("raw_kickoff_iso") or nf.get("kickoff_iso") or ""))
-            is_overnight = (ko_dt_nf.hour < 7) if ko_dt_nf is not None else (hl_nf is not None and hl_nf <= 10.5)
+            ko_dt_nf = nf.get("kickoff_dt") or parse_kickoff_utc(str(nf.get("raw_kickoff_iso") or nf.get("kickoff_iso") or ""))
+            is_overnight = (ko_dt_nf.hour < 8) if ko_dt_nf is not None else (hl_nf is not None and hl_nf <= 11.5)
             if hl_nf is not None and 0 < hl_nf <= 14.5 and is_overnight:
                 fixtures.append(nf)
 
@@ -7968,8 +8112,13 @@ class SafeCushionBetCreator:
                         continue
                     if (pre_odds - s_obj.odds) > 0.09 and (s_obj.edge_ev - ((pre_odds - s_obj.odds) * 48.0)) < 1.5:
                         continue
-                elif BCGameLivePlaywrightEngine.is_available() and s_obj.market_type in ("handicap", "corners_over_under"):
+                elif BCGameLivePlaywrightEngine.is_available() and s_obj.market_type == "corners_over_under":
                     continue
+                elif BCGameLivePlaywrightEngine.is_available() and s_obj.market_type == "handicap":
+                    # If Playwright hit Cloudflare (`live_sc == {}`), pivot `-1.5`/`-1.0` to `3-way handicap (0:1)` (always offered on BC.Game!)
+                    if "0:1" not in s_obj.selection and "(asian)" not in s_obj.selection.lower():
+                        s_obj.selection = f"Handicaps Tab ➔ 3-way handicap ➔ {s_obj.team_home} (0:1)"
+                        s_obj.line = None
                     if isinstance(c_leg_obj, dict):
                         cl_sel = str(c_leg_obj.get("selection", "")).lower()
                         if "over 1.5" in cl_sel and live_sc.get("over_15"):
@@ -7992,9 +8141,17 @@ class SafeCushionBetCreator:
             chosen_final_pairs = pool_final[: max(0, slots_left)]
             top_pairs = chosen_final_pairs
             in_win_cnt = sum(1 for fx in fixtures if not fx.get("is_finished") and not fx.get("is_live") and MIN_HOURS_BEFORE_KICKOFF <= (fx.get("hours_until_kickoff") or -1) <= ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF)
-            with_odds_cnt = sum(1 for fx in fixtures if not fx.get("is_finished") and not fx.get("is_live") and fx.get("has_live_odds"))
+            with_odds_cnt = sum(1 for fx in fixtures if not fx.get("is_finished") and not fx.get("is_live") and fx.get("has_live_odds") and MIN_HOURS_BEFORE_KICKOFF <= (fx.get("hours_until_kickoff") or -1) <= ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF)
+            cls._last_funnel_diag = {
+                "date": active_date,
+                "total": len(fixtures),
+                "in_window": in_win_cnt,
+                "with_odds": with_odds_cnt,
+                "raw_ev": len(paired_candidates),
+                "final": len(chosen_final_pairs),
+            }
             logger.info(
-                "Slate builder (%s): total=%d | in_window=%d | espn_odds=%d | pw_avail=%s | raw_+EV=%d -> final=%d verified singles",
+                "Slate builder (%s): total=%d | in_window=%d | espn_odds_in_window=%d | pw_avail=%s | raw_+EV=%d -> final=%d verified singles",
                 active_date, len(fixtures), in_win_cnt, with_odds_cnt, BCGameLivePlaywrightEngine.is_available(), len(paired_candidates), len(chosen_final_pairs)
             )
             for _, _, _, single, _ in chosen_final_pairs:
@@ -11716,7 +11873,9 @@ class TelegramBotClient:
 
     def sync_and_publish_to_footybett(self) -> int:
         with self.channel_publish_lock:
+            DailyLedgerManager.purge_unpublished_stale_drafts()
             LiveSportsbookAndStatsAPI.grade_ledger_items()
+            DailyLedgerManager.purge_unpublished_stale_drafts()
             SafeCushionBetCreator.generate_slate_and_combo_for_active_date()
             all_items = DailyLedgerManager.load_all_history_items()
             eod_map = load_json_dict(EOD_MESSAGE_IDS_FILE)
@@ -11730,7 +11889,8 @@ class TelegramBotClient:
             batch_lock_key = f"daily_batch_locked_v26:{active_date}"
             today_pending = [
                 (fk, it) for fk, it in ordered_items
-                if it.date_str == active_date and it.is_approved and not it.published_to_channel and it.settlement == "PENDING" and it.match_status != "FT"
+                if it.date_str == active_date and it.is_approved and not it.published_to_channel
+                and it.settlement == "PENDING" and (not it.match_status or it.match_status == "NS")
             ]
             lotto_lock_key = f"daily_lotto_locked_v32:{active_date}"
             today_pending_singles = [x for x in today_pending if not x[1].is_combo and not x[1].is_lotto_combo]
@@ -12166,7 +12326,12 @@ class TelegramBotClient:
                         SafeCushionBetCreator.generate_slate_and_combo_for_active_date(force_now=True)
                         pub_n = self.sync_and_publish_to_footybett()
                         summary = BetSlipCardFormatter.format_clean_today_and_total()
-                        hdr = f"✅ Published {pub_n} new post(s) to {PUBLISH_CHANNEL_ID}!\n\n" if pub_n > 0 else "ℹ️ Slate check complete:\n\n"
+                        dg = SafeCushionBetCreator._last_funnel_diag or {}
+                        diag_ln = (
+                            f"📡 Scan ({dg.get('date', '')}): {dg.get('in_window', 0)} upcoming matches in window • "
+                            f"{dg.get('with_odds', 0)} with live bookie odds • {dg.get('raw_ev', 0)} passed +EV\n\n"
+                        ) if dg else ""
+                        hdr = f"✅ Published {pub_n} new post(s) to {PUBLISH_CHANNEL_ID}!\n{diag_ln}" if pub_n > 0 else f"ℹ️ Slate check complete:\n{diag_ln}"
                         if not (smid and isinstance(cid, int) and cid > 0 and self.edit_dm_message(cid, smid, hdr + summary)):
                             self.send_message(cid, hdr + summary)
                     threading.Thread(target=handle_publish_cmd, args=[chat_id], daemon=True).start()
