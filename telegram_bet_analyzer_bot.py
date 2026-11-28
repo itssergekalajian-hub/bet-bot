@@ -33,6 +33,8 @@ import os
 import re
 import math
 import time
+import csv
+import io
 import json
 import html
 import base64
@@ -113,8 +115,8 @@ MIN_SINGLE_ODDS = 1.68
 MAX_DAILY_SINGLES = 4
 
 MIN_HOURS_BEFORE_KICKOFF = 0.25
-IDEAL_MAX_HOURS_BEFORE_KICKOFF = 9.5
-ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF = 12.0
+IDEAL_MAX_HOURS_BEFORE_KICKOFF = 14.0
+ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF = 17.5
 
 TIER1_PRIORITY_LEAGUE_SLUGS = {
     "uefa.champions", "uefa.europa", "uefa.europa.conf", "uefa.nations",
@@ -3088,7 +3090,7 @@ class LiveSportsbookAndStatsAPI:
         now_utc = datetime.datetime.now(datetime.timezone.utc)
 
         for rank_idx, (slug, league_title) in enumerate(BCGAME_VERIFIED_MENS_LEAGUES):
-            url = f"{cls.ESPN_LEAGUE_SCOREBOARD_TEMPLATE.format(slug=slug)}?dates={espn_date}&limit=100"
+            url = f"{cls.ESPN_LEAGUE_SCOREBOARD_TEMPLATE.format(slug=slug)}?dates={espn_date}&limit=100&region=us&lang=en"
             try:
                 raw_b = _http_request_bytes(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=4)
                 if True:
@@ -3101,6 +3103,21 @@ class LiveSportsbookAndStatsAPI:
                         if m_key not in seen_match_keys:
                             seen_match_keys.add(m_key)
                             parsed["board_query_date"] = date_str
+                            if not parsed.get("has_live_odds") and not parsed.get("is_finished") and not parsed.get("is_live"):
+                                g_od = ExternalAnalyticsCollector.lookup_global_bookie_odds(parsed["home"], parsed["away"])
+                                if g_od:
+                                    parsed["has_live_odds"] = True
+                                    if g_od.get("home_1x2"):
+                                        parsed["home_odds"] = g_od["home_1x2"]
+                                    if g_od.get("draw_1x2"):
+                                        parsed["draw_odds"] = g_od["draw_1x2"]
+                                    if g_od.get("away_1x2"):
+                                        parsed["away_odds"] = g_od["away_1x2"]
+                                    if g_od.get("over_25"):
+                                        parsed["over_odds"] = g_od["over_25"]
+                                        parsed["ou_line"] = 2.5
+                                    if g_od.get("under_25"):
+                                        parsed["under_odds"] = g_od["under_25"]
                             results.append(parsed)
             except Exception:
                 pass
@@ -5212,6 +5229,229 @@ class ExternalAnalyticsCollector:
     _external_elo_projections: Dict[str, float] = {}
     _espn_prematch_cache: Dict[str, Dict[str, Any]] = {}
 
+
+    @classmethod
+    def refresh_global_non_cloudflare_odds(cls, force: bool = False) -> Dict[str, Dict[str, float]]:
+        """
+        v47.0 Non-Cloudflare, Non-Geo-Blocked Global Bookmaker Odds Hub:
+        1. Kambi / Unibet European Akamai CDN (`eu-offering-api.kambicdn.com` / `eu1.offering-api.kambicdn.com`)
+           -> Real live decimal odds (`1x2`, `Over/Under 2.5/1.5/3.5`, `BTTS`, `Double Chance`, `Draw No Bet`)
+           across ALL global leagues including Americas (`MLS`, `Liga MX`, `Brasileirao`, `Argentina`, `Colombia`, `Chile`) & Europe!
+        2. `https://www.football-data.co.uk/fixtures.csv` -> Static plain CSV with real 1xBet (`1XBH/D/A`),
+           Pinnacle (`PSH/D/A`), Market Avg (`AvgH/D/A`), Bet365 (`B365H/D/A`), Over/Under 2.5 & Asian Handicap!
+        """
+        now = time.time()
+        if not force and cls._global_bookie_odds_cache and (now - cls._global_bookie_odds_ts < 1200):
+            return cls._global_bookie_odds_cache
+        cls._global_bookie_odds_ts = now
+        merged: Dict[str, Dict[str, float]] = {}
+
+        def _store_match_odds(h_raw: str, a_raw: str, od_map: Dict[str, float]) -> None:
+            nh = normalize_team_str(to_bcgame_team_name(h_raw))
+            na = normalize_team_str(to_bcgame_team_name(a_raw))
+            if not nh or not na or nh == na:
+                return
+            clean = {k: round(float(v), 2) for k, v in od_map.items() if isinstance(v, (int, float)) and 1.02 <= float(v) <= 40.0}
+            if not clean:
+                return
+            dest = merged.setdefault(f"{nh}_vs_{na}", {})
+            for kk, vv in clean.items():
+                dest.setdefault(kk, vv)
+
+        # ── Source A: Kambi / Unibet European Akamai CDN JSON (All Global Football Matches) ──
+        kambi_urls = [
+            "https://eu-offering-api.kambicdn.com/offering/v2018/ub/listView/football/all/all/all/matches.json?lang=en_GB&market=ZZ&useCombined=true",
+            "https://eu1.offering-api.kambicdn.com/offering/v2018/ub/listView/football/all/all/all/matches.json?lang=en_GB&market=ZZ&useCombined=true",
+            "https://eu-offering-api.kambicdn.com/offering/v2018/paf/listView/football/all/all/all/matches.json?lang=en_GB&market=ZZ&useCombined=true",
+        ]
+        for k_url in kambi_urls:
+            try:
+                raw_k = _http_request_bytes(k_url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}, timeout=6.5)
+                k_data = json.loads(raw_k.decode("utf-8", errors="ignore"))
+                evs = k_data.get("events") or []
+                if not evs:
+                    continue
+                for wrapper in evs:
+                    ev_info = (wrapper.get("event") or {}) if isinstance(wrapper, dict) else {}
+                    h_nm = str(ev_info.get("homeName") or "").strip()
+                    a_nm = str(ev_info.get("awayName") or "").strip()
+                    if not h_nm or not a_nm:
+                        continue
+                    od_k: Dict[str, float] = {}
+                    for bo in (wrapper.get("betOffers") or []):
+                        if not isinstance(bo, dict):
+                            continue
+                        crit = (bo.get("criterion") or {})
+                        c_lbl = str(crit.get("englishLabel") or crit.get("label") or bo.get("betOfferType", {}).get("englishName") or "").lower()
+                        outcomes = bo.get("outcomes") or []
+                        if any(x in c_lbl for x in ("full time", "regular time", "match", "1x2")) and "half" not in c_lbl and "corner" not in c_lbl:
+                            for oc in outcomes:
+                                o_val = float(oc.get("odds") or 0) / 1000.0
+                                o_tp = str(oc.get("type") or "")
+                                if o_val >= 1.02:
+                                    if o_tp == "OT_ONE":
+                                        od_k.setdefault("home_1x2", o_val)
+                                    elif o_tp == "OT_CROSS":
+                                        od_k.setdefault("draw_1x2", o_val)
+                                    elif o_tp == "OT_TWO":
+                                        od_k.setdefault("away_1x2", o_val)
+                        elif "total goals" in c_lbl or ("over/under" in c_lbl and "corner" not in c_lbl and "card" not in c_lbl and "half" not in c_lbl):
+                            for oc in outcomes:
+                                o_val = float(oc.get("odds") or 0) / 1000.0
+                                ln_v = float(oc.get("line") or 0) / 1000.0
+                                o_tp = str(oc.get("type") or "")
+                                if o_val >= 1.02:
+                                    if abs(ln_v - 2.5) < 0.05:
+                                        if o_tp == "OT_OVER":
+                                            od_k.setdefault("over_25", o_val)
+                                        elif o_tp == "OT_UNDER":
+                                            od_k.setdefault("under_25", o_val)
+                                    elif abs(ln_v - 1.5) < 0.05 and o_tp == "OT_OVER":
+                                        od_k.setdefault("over_15", o_val)
+                                    elif abs(ln_v - 3.5) < 0.05 and o_tp == "OT_UNDER":
+                                        od_k.setdefault("under_35", o_val)
+                        elif "both teams to score" in c_lbl and "half" not in c_lbl:
+                            for oc in outcomes:
+                                o_val = float(oc.get("odds") or 0) / 1000.0
+                                if o_val >= 1.02 and str(oc.get("type") or "") == "OT_YES":
+                                    od_k.setdefault("btts_yes", o_val)
+                        elif "double chance" in c_lbl and "half" not in c_lbl:
+                            for oc in outcomes:
+                                o_val = float(oc.get("odds") or 0) / 1000.0
+                                lbl_o = str(oc.get("label") or oc.get("englishLabel") or "").upper()
+                                if o_val >= 1.02:
+                                    if lbl_o == "1X":
+                                        od_k.setdefault("dc_1x", o_val)
+                                    elif lbl_o == "X2":
+                                        od_k.setdefault("dc_x2", o_val)
+                        elif "draw no bet" in c_lbl and "half" not in c_lbl:
+                            for oc in outcomes:
+                                o_val = float(oc.get("odds") or 0) / 1000.0
+                                o_tp = str(oc.get("type") or "")
+                                if o_val >= 1.02:
+                                    if o_tp == "OT_ONE":
+                                        od_k.setdefault("dnb_home", o_val)
+                                    elif o_tp == "OT_TWO":
+                                        od_k.setdefault("dnb_away", o_val)
+                    if od_k:
+                        _store_match_odds(h_nm, a_nm, od_k)
+                if merged:
+                    break
+            except Exception:
+                pass
+
+        # ── Source B: Football-Data.co.uk `fixtures.csv` (1xBet, Pinnacle, Market Avg, Bet365) ──
+        try:
+            raw_fd = _http_request_bytes(
+                "https://www.football-data.co.uk/fixtures.csv",
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=6.0
+            )
+            csv_txt = raw_fd.decode("utf-8-sig", errors="ignore")
+            reader = csv.DictReader(io.StringIO(csv_txt))
+            for row in reader:
+                h_fd = str(row.get("HomeTeam") or "").strip()
+                a_fd = str(row.get("AwayTeam") or "").strip()
+                if not h_fd or not a_fd:
+                    continue
+                def _first_flt(keys: List[str]) -> float:
+                    for kk in keys:
+                        v_s = str(row.get(kk) or "").strip()
+                        if v_s:
+                            try:
+                                fv = float(v_s)
+                                if fv >= 1.02:
+                                    return fv
+                            except Exception:
+                                pass
+                    return 0.0
+                od_fd: Dict[str, float] = {}
+                h1 = _first_flt(["1XBH", "PSH", "AvgH", "B365H", "WHH"])
+                d1 = _first_flt(["1XBD", "PSD", "AvgD", "B365D", "WHD"])
+                a1 = _first_flt(["1XBA", "PSA", "AvgA", "B365A", "WHA"])
+                o25 = _first_flt(["1XB>2.5", "P>2.5", "Avg>2.5", "B365>2.5"])
+                u25 = _first_flt(["1XB<2.5", "P<2.5", "Avg<2.5", "B365<2.5"])
+                if h1:
+                    od_fd["home_1x2"] = h1
+                if d1:
+                    od_fd["draw_1x2"] = d1
+                if a1:
+                    od_fd["away_1x2"] = a1
+                if o25:
+                    od_fd["over_25"] = o25
+                if u25:
+                    od_fd["under_25"] = u25
+                ahh_s = str(row.get("AHh") or "").strip()
+                ahh_od = _first_flt(["PAHH", "AvgAHH", "B365AHH"])
+                if ahh_s and ahh_od:
+                    try:
+                        ah_ln = float(ahh_s)
+                        if abs(ah_ln - (-1.0)) < 0.05:
+                            od_fd["ah_home_m10"] = ahh_od
+                        elif abs(ah_ln - (-1.5)) < 0.05:
+                            od_fd["ah_home_m15"] = ahh_od
+                        elif abs(ah_ln - (-1.25)) < 0.05:
+                            od_fd["asian_home_m125"] = ahh_od
+                    except Exception:
+                        pass
+                if od_fd:
+                    _store_match_odds(h_fd, a_fd, od_fd)
+        except Exception:
+            pass
+
+        if merged:
+            cls._global_bookie_odds_cache = merged
+            logger.info("Loaded global non-Cloudflare bookmaker odds for %d upcoming matches", len(merged))
+        return cls._global_bookie_odds_cache
+
+    @classmethod
+    def lookup_global_bookie_odds(cls, home: str, away: str, slug: str = "", event_id: str = "") -> Dict[str, float]:
+        cls.refresh_global_non_cloudflare_odds()
+        nh = normalize_team_str(to_bcgame_team_name(home))
+        na = normalize_team_str(to_bcgame_team_name(away))
+        direct = cls._global_bookie_odds_cache.get(f"{nh}_vs_{na}")
+        if direct:
+            return dict(direct)
+        for k_g, v_g in cls._global_bookie_odds_cache.items():
+            if "_vs_" in k_g:
+                gh, ga = k_g.split("_vs_", 1)
+                if teams_match(nh, gh) and teams_match(na, ga):
+                    return dict(v_g)
+        # Fallback C: ESPN Core v2 Odds endpoint (`sports.core.api.espn.com/.../odds?lang=en&region=us`)
+        if slug and event_id:
+            ck = f"{slug}:{event_id}"
+            if ck in cls._espn_core_odds_cache:
+                return dict(cls._espn_core_odds_cache[ck])
+            core_u = f"https://sports.core.api.espn.com/v2/sports/soccer/leagues/{slug}/events/{event_id}/competitions/{event_id}/odds?lang=en&region=us"
+            try:
+                raw_c = _http_request_bytes(core_u, headers={"User-Agent": "Mozilla/5.0"}, timeout=3.5)
+                c_json = json.loads(raw_c.decode("utf-8", errors="ignore"))
+                items_c = c_json.get("items") or []
+                od_c: Dict[str, float] = {}
+                for it_c in items_c:
+                    if not isinstance(it_c, dict):
+                        continue
+                    hm_c = LiveSportsbookAndStatsAPI._american_to_decimal((it_c.get("homeTeamOdds") or {}).get("moneyLine"))
+                    am_c = LiveSportsbookAndStatsAPI._american_to_decimal((it_c.get("awayTeamOdds") or {}).get("moneyLine"))
+                    dm_c = LiveSportsbookAndStatsAPI._american_to_decimal((it_c.get("drawOdds") or {}).get("moneyLine"))
+                    ov_c = LiveSportsbookAndStatsAPI._american_to_decimal(it_c.get("overOdds"))
+                    un_c = LiveSportsbookAndStatsAPI._american_to_decimal(it_c.get("underOdds"))
+                    if hm_c:
+                        od_c.setdefault("home_1x2", hm_c)
+                    if dm_c:
+                        od_c.setdefault("draw_1x2", dm_c)
+                    if am_c:
+                        od_c.setdefault("away_1x2", am_c)
+                    if ov_c and abs(float(it_c.get("overUnder") or 2.5) - 2.5) < 0.1:
+                        od_c.setdefault("over_25", ov_c)
+                    if un_c and abs(float(it_c.get("overUnder") or 2.5) - 2.5) < 0.1:
+                        od_c.setdefault("under_25", un_c)
+                cls._espn_core_odds_cache[ck] = od_c
+                return dict(od_c)
+            except Exception:
+                cls._espn_core_odds_cache[ck] = {}
+        return {}
+
     @classmethod
     def refresh_external_analytics_feeds(cls):
         now = time.time()
@@ -5316,6 +5556,9 @@ class ExternalAnalyticsCollector:
 
     _bcgame_portal_cache: Dict[str, Dict[str, Any]] = {}
     _oddspedia_odds_cache: Dict[str, Dict[str, float]] = {}
+    _global_bookie_odds_cache: Dict[str, Dict[str, float]] = {}
+    _global_bookie_odds_ts: float = 0.0
+    _espn_core_odds_cache: Dict[str, Dict[str, float]] = {}
     _last_oddspedia_ts: float = 0.0
     _last_apif_http_ts: float = 0.0
 
@@ -5760,7 +6003,14 @@ class ExternalAnalyticsCollector:
         for k_op_f, v_op_f in op_entry.items():
             api_odds.setdefault(k_op_f, v_op_f)
 
-        has_espn_odds = bool(m_fixture.get("home_odds") or m_fixture.get("over_odds"))
+        # Priority 2.8: Non-Cloudflare Global Bookmaker Hub (Kambi/Unibet CDN + Football-Data.co.uk CSV + ESPN Core v2 Odds)
+        glob_od = cls.lookup_global_bookie_odds(
+            home, away, str(m_fixture.get("league_slug") or ""), str(m_fixture.get("event_id") or "")
+        )
+        for k_gl, v_gl in glob_od.items():
+            api_odds.setdefault(k_gl, v_gl)
+
+        has_espn_odds = bool(m_fixture.get("home_odds") or m_fixture.get("over_odds") or glob_od)
         # STRICT VERIFICATION: Only mark verified when REAL bookmaker odds exist (NEVER from bare `fid` alone!)
         is_verified_on_bookmakers = 1.0 if (api_odds or has_espn_odds) else 0.0
         has_real_corners_odds = 1.0 if ("corners_over_95" in api_odds) else 0.0
@@ -6037,7 +6287,7 @@ class ExternalAnalyticsCollector:
         if event_id in cls._espn_prematch_cache:
             return cls._espn_prematch_cache[event_id]
 
-        url = f"{LiveSportsbookAndStatsAPI.ESPN_SUMMARY_URL}?event={event_id}"
+        url = f"{LiveSportsbookAndStatsAPI.ESPN_SUMMARY_URL}?event={event_id}&region=us&lang=en"
         try:
             raw_sum = _http_request_bytes(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=4)
             if True:
@@ -7987,24 +8237,22 @@ class SafeCushionBetCreator:
         lotto_lock_key = f"daily_lotto_locked_v32:{active_date}"
         published_today_singles = [
             i for i in existing_singles
-            if i.published_to_channel and int(getattr(i, "channel_message_id", 0) or 0) > 1
+            if i.published_to_channel or int(getattr(i, "channel_message_id", 0) or 0) > 1
         ]
-        if not published_today_singles and not any(i.published_to_channel for i in existing_singles):
-            if DailyLedgerManager.is_locked_in_channel(batch_lock_key):
-                logger.warning("Cleared stale %s because 0 singles are published for %s", batch_lock_key, active_date)
-                DailyLedgerManager.unlock_in_channel(batch_lock_key)
-        main_batch_already_done = DailyLedgerManager.is_locked_in_channel(batch_lock_key) or (
-            len(existing_singles) >= 1 and any(i.published_to_channel for i in existing_singles)
-        )
+        if not published_today_singles and DailyLedgerManager.is_locked_in_channel(batch_lock_key):
+            DailyLedgerManager.unlock_in_channel(batch_lock_key)
+        # v47.0 Rolling All-Day Slate (09:00–23:59 Local / 07:00–21:59 UTC):
+        # Never block early afternoon games waiting for 15:00 Local, and never freeze remaining Single slots
+        # if only 1-2 morning picks posted earlier — keep `MAX_DAILY_SINGLES - len(existing_singles)` open!
+        main_batch_already_done = len(existing_singles) >= MAX_DAILY_SINGLES
         if main_batch_already_done and (has_lotto_already or DailyLedgerManager.is_locked_in_channel(lotto_lock_key)):
             return existing
 
         now_utc = datetime.datetime.now(datetime.timezone.utc)
-        if not force_now and now_utc.hour < 13:
-            logger.info("Waiting for 13:00 UTC (15:00 Local) pre-match tipster release window before building daily slate...")
+        if not force_now and now_utc.hour < 7:
+            logger.info("Quiet overnight window (< 07:00 UTC / 09:00 Local) — morning scan starts at 09:00 Local...")
             return existing
-        # Never generate a late-night phantom Lotto after 19:00 UTC (21:00 Local) once today's main batch is already live!
-        if not force_now and main_batch_already_done and now_utc.hour >= 19:
+        if not force_now and len(published_today_singles) >= 2 and now_utc.hour >= 20 and (has_lotto_already or DailyLedgerManager.is_locked_in_channel(lotto_lock_key)):
             return existing
 
         buzz_teams = ChannelBuzzRadar.fetch_channel_buzz_teams()
@@ -8061,9 +8309,16 @@ class SafeCushionBetCreator:
         under_count = 0
         over25_count = 0
         btts_count = 0
+        already_posted_matches = {
+            f"{normalize_team_str(ex_s.team_home)}_vs_{normalize_team_str(ex_s.team_away)}"
+            for ex_s in existing_singles
+        }
         for cand in paired_candidates:
             s_cand = cand[3]
             if s_cand.odds < MIN_SINGLE_ODDS:
+                continue
+            mk_cand = f"{normalize_team_str(s_cand.team_home)}_vs_{normalize_team_str(s_cand.team_away)}"
+            if mk_cand in already_posted_matches:
                 continue
             sel_l = s_cand.selection.lower()
             if s_cand.market_type == "corners_over_under":
@@ -8717,7 +8972,7 @@ class BetSlipCardFormatter:
                 if s.alt_bcgame_line:
                     lines.append(f"   🛡️ Safe Alt: {s.alt_bcgame_line.split('➔')[0].strip() if '(' in s.alt_bcgame_line else s.alt_bcgame_line}")
         else:
-            lines.append("• Next slate publishes at 15:00 Local after live BC.Game odds & sharp verification.")
+            lines.append("• Scanning all-day fixtures (09:00–23:59 Local) — early, afternoon & evening +EV picks post automatically once verified.")
 
         if safe_combos:
             c = safe_combos[0]
@@ -11893,50 +12148,51 @@ class TelegramBotClient:
                 and it.settlement == "PENDING" and (not it.match_status or it.match_status == "NS")
             ]
             lotto_lock_key = f"daily_lotto_locked_v32:{active_date}"
-            today_pending_singles = [x for x in today_pending if not x[1].is_combo and not x[1].is_lotto_combo]
-            if len(today_pending_singles) >= 1 and not DailyLedgerManager.is_locked_in_channel(batch_lock_key):
-                single_idx = 0
-                posted_any_single = False
-                for fk, it in today_pending:
-                    pick_lock_key = f"pick:{fk}"
-                    if not it.is_combo:
-                        single_idx += 1
-                        open_card = BetSlipCardFormatter.format_open_bet_card(it, pick_number=single_idx)
+            already_pub_singles_cnt = sum(
+                1 for _, it_x in ordered_items
+                if it_x.date_str == active_date and it_x.is_approved and it_x.published_to_channel
+                and not it_x.is_combo and not it_x.is_lotto_combo
+            )
+            already_pub_safe_combo = any(
+                it_x.date_str == active_date and it_x.is_approved and it_x.published_to_channel
+                and it_x.is_combo and not (it_x.is_lotto_combo or it_x.market_type == "lotto_parlay")
+                for _, it_x in ordered_items
+            )
+            single_idx = already_pub_singles_cnt
+            for fk, it in today_pending:
+                pick_lock_key = f"pick:{fk}"
+                if DailyLedgerManager.is_locked_in_channel(pick_lock_key):
+                    continue
+                is_lotto_it = bool(it.is_lotto_combo or it.market_type == "lotto_parlay")
+                if is_lotto_it and DailyLedgerManager.is_locked_in_channel(lotto_lock_key):
+                    continue
+                if it.is_combo and not is_lotto_it and already_pub_safe_combo:
+                    continue
+                if not it.is_combo and not is_lotto_it:
+                    if single_idx >= MAX_DAILY_SINGLES:
+                        continue
+                    single_idx += 1
+                    open_card = BetSlipCardFormatter.format_open_bet_card(it, pick_number=single_idx)
+                else:
+                    open_card = BetSlipCardFormatter.format_open_bet_card(it)
+                msg_id = self.send_message(PUBLISH_CHANNEL_ID, open_card, remove_kb=False)
+                if msg_id:
+                    it.published_to_channel = True
+                    if not getattr(it, "published_at_epoch", 0.0):
+                        it.published_at_epoch = time.time()
+                    if msg_id > 1:
+                        it.channel_message_id = msg_id
+                    DailyLedgerManager.mark_locked_in_channel(pick_lock_key)
+                    DailyLedgerManager.mark_locked_in_channel(f"pick_v26:{fk}")
+                    if is_lotto_it:
+                        DailyLedgerManager.mark_locked_in_channel(lotto_lock_key)
+                    elif it.is_combo:
+                        already_pub_safe_combo = True
                     else:
-                        open_card = BetSlipCardFormatter.format_open_bet_card(it)
-                    msg_id = self.send_message(PUBLISH_CHANNEL_ID, open_card, remove_kb=False)
-                    if msg_id:
-                        it.published_to_channel = True
-                        if not getattr(it, "published_at_epoch", 0.0):
-                            it.published_at_epoch = time.time()
-                        if msg_id > 1:
-                            it.channel_message_id = msg_id
-                        DailyLedgerManager.mark_locked_in_channel(pick_lock_key)
-                        DailyLedgerManager.mark_locked_in_channel(f"pick_v26:{fk}")
-                        if not it.is_combo and not it.is_lotto_combo:
-                            posted_any_single = True
-                        if it.is_lotto_combo or it.market_type == "lotto_parlay":
-                            DailyLedgerManager.mark_locked_in_channel(lotto_lock_key)
-                        published_count += 1
-                        updated = True
-                        time.sleep(1.0)
-                if posted_any_single:
-                    DailyLedgerManager.mark_locked_in_channel(batch_lock_key)
-            elif DailyLedgerManager.is_locked_in_channel(batch_lock_key):
-                for fk, it in today_pending:
-                    if (it.is_lotto_combo or it.market_type == "lotto_parlay") and not DailyLedgerManager.is_locked_in_channel(lotto_lock_key):
-                        open_card = BetSlipCardFormatter.format_open_bet_card(it)
-                        msg_id = self.send_message(PUBLISH_CHANNEL_ID, open_card, remove_kb=False)
-                        if msg_id:
-                            it.published_to_channel = True
-                            if msg_id > 1:
-                                it.channel_message_id = msg_id
-                            DailyLedgerManager.mark_locked_in_channel(f"pick:{fk}")
-                            DailyLedgerManager.mark_locked_in_channel(f"pick_v26:{fk}")
-                            DailyLedgerManager.mark_locked_in_channel(lotto_lock_key)
-                            published_count += 1
-                            updated = True
-                            time.sleep(1.0)
+                        DailyLedgerManager.mark_locked_in_channel(batch_lock_key)
+                    published_count += 1
+                    updated = True
+                    time.sleep(1.0)
 
             for full_key, item in ordered_items:
                 if not item.is_approved or item.date_str < TRACKING_START_DATE:
@@ -12417,12 +12673,14 @@ class TelegramBotClient:
                     threading.Thread(target=handle_custom_bet_audit, args=[chat_id, text], daemon=True).start()
                     continue
 
-                # 6. Default (/scan, /start, /results, /stats) -> Full Today Slate & Total Record
+                # 6. Default (/scan, /start, /results, /stats) -> Instant Today Slate & Total Record (use /publish to force full scan)
                 if isinstance(chat_id, int) and chat_id > 0:
-                    def handle_clean_view(cid):
-                        self.sync_and_publish_to_footybett()
+                    def handle_clean_view(cid, cmd_l):
+                        if cmd_l == "/results":
+                            LiveSportsbookAndStatsAPI.grade_ledger_items()
+                        DailyLedgerManager.purge_unpublished_stale_drafts()
                         self.send_message(cid, BetSlipCardFormatter.format_clean_today_and_total())
-                    threading.Thread(target=handle_clean_view, args=[chat_id], daemon=True).start()
+                    threading.Thread(target=handle_clean_view, args=[chat_id, low_t], daemon=True).start()
 
             time.sleep(1)
 
