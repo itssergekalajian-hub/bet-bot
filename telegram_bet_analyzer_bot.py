@@ -323,6 +323,17 @@ BCGAME_OFFICIAL_TEAM_NAMES: Dict[str, str] = {
     "wolverhampton wanderers": "Wolverhampton Wanderers",
     "crystal palace": "Crystal Palace",
     "nottingham forest": "Nottingham Forest",
+    "nott m forest": "Nottingham Forest",
+    "ath madrid": "Atletico Madrid",
+    "ath bilbao": "Athletic Bilbao",
+    "m gladbach": "Borussia Monchengladbach",
+    "mgladbach": "Borussia Monchengladbach",
+    "sp lisbon": "Sporting Lisbon",
+    "sporting cp": "Sporting Lisbon",
+    "dep la coruna": "Deportivo La Coruna",
+    "dep a coruna": "Deportivo La Coruna",
+    "deportivo a coruna": "Deportivo La Coruna",
+    "espanol": "Espanyol",
     "afc bournemouth": "AFC Bournemouth",
     "leicester city": "Leicester City",
     "ipswich town": "Ipswich Town",
@@ -5260,9 +5271,10 @@ class ExternalAnalyticsCollector:
 
         # ── Source A: Kambi / Unibet European Akamai CDN JSON (All Global Football Matches) ──
         kambi_urls = [
-            "https://eu-offering-api.kambicdn.com/offering/v2018/ub/listView/football/all/all/all/matches.json?lang=en_GB&market=ZZ&useCombined=true",
-            "https://eu1.offering-api.kambicdn.com/offering/v2018/ub/listView/football/all/all/all/matches.json?lang=en_GB&market=ZZ&useCombined=true",
-            "https://eu-offering-api.kambicdn.com/offering/v2018/paf/listView/football/all/all/all/matches.json?lang=en_GB&market=ZZ&useCombined=true",
+            "https://eu-offering-api.kambicdn.com/offering/v2018/ubca/listView/football/all/all/all/matches.json?lang=en_GB&market=CA&client_id=2&channel_id=1&useCombined=true",
+            "https://eu-offering-api.kambicdn.com/offering/v2018/paf/listView/football/all/all/all/matches.json?lang=en_GB&market=FI&client_id=2&channel_id=1&useCombined=true",
+            "https://eu.offering-api.kambicdn.com/offering/v2018/hgtnl/listView/football/all/all/all/matches.json?channel_id=1&client_id=200&lang=en_GB&market=NL&useCombined=true",
+            "https://eu-offering-api.kambicdn.com/offering/v2018/ub/listView/football/all/all/all/matches.json?lang=en_GB&market=ZZ&client_id=2&channel_id=1&useCombined=true",
         ]
         for k_url in kambi_urls:
             try:
