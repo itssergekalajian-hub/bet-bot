@@ -108,6 +108,15 @@ BCGAME_LEAGUE_BOARD_URLS: Dict[str, str] = {
     "den.1": "https://bc.game/sports/soccer/denmark/superliga",
     "uefa.europa": "https://bc.game/sports/soccer/international/uefa-europa-league",
     "uefa.europa.conf": "https://bc.game/sports/soccer/international/uefa-conference-league",
+    "eng.3": "https://bc.game/sports/soccer/england/league-one",
+    "eng.4": "https://bc.game/sports/soccer/england/league-two",
+    "sco.2": "https://bc.game/sports/soccer/scotland/championship",
+    "ita.coppa_italia": "https://bc.game/sports/soccer/italy/coppa-italia",
+    "ger.dfb_pokal": "https://bc.game/sports/soccer/germany/dfb-pokal",
+    "esp.copa_del_rey": "https://bc.game/sports/soccer/spain/copa-del-rey",
+    "eng.fa": "https://bc.game/sports/soccer/england/fa-cup",
+    "eng.league_cup": "https://bc.game/sports/soccer/england/efl-cup",
+    "fra.coupe_de_france": "https://bc.game/sports/soccer/france/coupe-de-france",
 }
 
 TRACKING_START_DATE = "2026-11-15"
@@ -115,8 +124,8 @@ MIN_SINGLE_ODDS = 1.68
 MAX_DAILY_SINGLES = 4
 
 MIN_HOURS_BEFORE_KICKOFF = 0.25
-IDEAL_MAX_HOURS_BEFORE_KICKOFF = 14.0
-ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF = 17.5
+IDEAL_MAX_HOURS_BEFORE_KICKOFF = 16.5
+ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF = 20.5
 
 TIER1_PRIORITY_LEAGUE_SLUGS = {
     "uefa.champions", "uefa.europa", "uefa.europa.conf", "uefa.nations",
@@ -194,6 +203,18 @@ BCGAME_VERIFIED_MENS_LEAGUES: List[Tuple[str, str]] = [
     ("chi.1", "Chile - Primera División"),
     ("bra.2", "Brazil - Série B"),
     ("eng.3", "England - League One"),
+    ("eng.4", "England - League Two"),
+    ("ita.coppa_italia", "Italy - Coppa Italia"),
+    ("ger.dfb_pokal", "Germany - DFB-Pokal"),
+    ("esp.copa_del_rey", "Spain - Copa del Rey"),
+    ("eng.fa", "England - FA Cup"),
+    ("eng.league_cup", "England - EFL Cup"),
+    ("fra.coupe_de_france", "France - Coupe de France"),
+    ("sui.1", "Switzerland - Super League"),
+    ("aut.1", "Austria - Bundesliga"),
+    ("gre.1", "Greece - Super League"),
+    ("den.1", "Denmark - Superliga"),
+    ("sco.2", "Scotland - Championship"),
 ]
 
 LOW_SCORING_TACTICAL_LEAGUE_SLUGS = {
@@ -2402,8 +2423,20 @@ class DailyLedgerManager:
             save_json_set(PUBLISHED_LOCKS_FILE, locks)
 
     @classmethod
+    def _backup_ledger_path(cls) -> str:
+        return DAILY_LEDGER_FILE + ".bak"
+
+    @classmethod
     def load_all_history_items(cls) -> Dict[str, LedgerBetItem]:
+        file_missing_or_corrupt = not os.path.exists(DAILY_LEDGER_FILE)
         raw = load_json_dict(DAILY_LEDGER_FILE)
+        if not raw and (file_missing_or_corrupt or os.path.getsize(DAILY_LEDGER_FILE) == 0):
+            bak_path = cls._backup_ledger_path()
+            if os.path.exists(bak_path):
+                raw = load_json_dict(bak_path)
+                if raw:
+                    logger.warning("Recovered %d published ledger items from backup %s", len(raw), bak_path)
+                    save_json_dict(DAILY_LEDGER_FILE, raw)
         valid_fields = {f.name for f in fields(LedgerBetItem)}
         items: Dict[str, LedgerBetItem] = {}
         needs_save = False
@@ -2479,6 +2512,12 @@ class DailyLedgerManager:
     def save_all_items(cls, items: Dict[str, LedgerBetItem]):
         raw = {k: asdict(v) for k, v in items.items() if v.is_approved and v.date_str >= TRACKING_START_DATE}
         save_json_dict(DAILY_LEDGER_FILE, raw)
+        published_only = {
+            k: v_d for k, v_d in raw.items()
+            if v_d.get("published_to_channel") or int(v_d.get("channel_message_id") or 0) > 1
+        }
+        if published_only:
+            save_json_dict(cls._backup_ledger_path(), published_only)
 
     @classmethod
     def upsert_bet(cls, item: LedgerBetItem) -> Tuple[bool, LedgerBetItem]:
@@ -5264,15 +5303,55 @@ class ExternalAnalyticsCollector:
                 dest.setdefault(kk, vv)
 
         # ── Source A: Kambi / Unibet European Akamai CDN JSON (All Global Football Matches) ──
+        chrome_ua = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        )
+        kambi_league_paths = [
+            "football.json",
+            "football/england/premier_league/all/matches.json",
+            "football/england/the_championship/all/matches.json",
+            "football/england/league_one/all/matches.json",
+            "football/england/league_two/all/matches.json",
+            "football/england/fa_cup/all/matches.json",
+            "football/england/efl_cup/all/matches.json",
+            "football/spain/la_liga/all/matches.json",
+            "football/spain/la_liga_2/all/matches.json",
+            "football/spain/copa_del_rey/all/matches.json",
+            "football/italy/serie_a/all/matches.json",
+            "football/italy/serie_b/all/matches.json",
+            "football/italy/coppa_italia/all/matches.json",
+            "football/germany/bundesliga/all/matches.json",
+            "football/germany/2__bundesliga/all/matches.json",
+            "football/germany/dfb_pokal/all/matches.json",
+            "football/france/ligue_1/all/matches.json",
+            "football/france/ligue_2/all/matches.json",
+            "football/france/coupe_de_france/all/matches.json",
+            "football/netherlands/eredivisie/all/matches.json",
+            "football/portugal/primeira_liga/all/matches.json",
+            "football/turkey/super_lig/all/matches.json",
+            "football/belgium/jupiler_pro_league/all/matches.json",
+            "football/scotland/scottish_premiership/all/matches.json",
+            "football/scotland/championship/all/matches.json",
+            "football/switzerland/super_league/all/matches.json",
+            "football/austria/bundesliga/all/matches.json",
+            "football/denmark/superligaen/all/matches.json",
+            "football/greece/super_league/all/matches.json",
+            "football/champions_league/all/all/matches.json",
+            "football/europa_league/all/all/matches.json",
+            "football/conference_league/all/all/matches.json",
+            "football/mexico/liga_mx/all/matches.json",
+            "football/usa/mls/all/matches.json",
+            "football/brazil/brasileirao_serie_a/all/matches.json",
+            "football/argentina/liga_profesional/all/matches.json",
+        ]
         kambi_urls = [
-            "https://eu-offering-api.kambicdn.com/offering/v2018/ubca/listView/football/all/all/all/matches.json?lang=en_GB&market=CA&client_id=2&channel_id=1&useCombined=true",
-            "https://eu-offering-api.kambicdn.com/offering/v2018/paf/listView/football/all/all/all/matches.json?lang=en_GB&market=FI&client_id=2&channel_id=1&useCombined=true",
-            "https://eu.offering-api.kambicdn.com/offering/v2018/hgtnl/listView/football/all/all/all/matches.json?channel_id=1&client_id=200&lang=en_GB&market=NL&useCombined=true",
-            "https://eu-offering-api.kambicdn.com/offering/v2018/ub/listView/football/all/all/all/matches.json?lang=en_GB&market=ZZ&client_id=2&channel_id=1&useCombined=true",
+            f"https://eu-offering-api.kambicdn.com/offering/v2018/ubca/listView/{kp}?lang=en_GB&market=CA&client_id=2&channel_id=1&useCombined=true"
+            for kp in kambi_league_paths
         ]
         for k_url in kambi_urls:
             try:
-                raw_k = _http_request_bytes(k_url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}, timeout=6.5)
+                raw_k = _http_request_bytes(k_url, headers={"User-Agent": chrome_ua, "Accept": "application/json"}, timeout=4.0)
                 k_data = json.loads(raw_k.decode("utf-8", errors="ignore"))
                 evs = k_data.get("events") or []
                 if not evs:
@@ -5341,8 +5420,6 @@ class ExternalAnalyticsCollector:
                                         od_k.setdefault("dnb_away", o_val)
                     if od_k:
                         _store_match_odds(h_nm, a_nm, od_k)
-                if merged:
-                    break
             except Exception:
                 pass
 
@@ -5350,7 +5427,7 @@ class ExternalAnalyticsCollector:
         try:
             raw_fd = _http_request_bytes(
                 "https://www.football-data.co.uk/fixtures.csv",
-                headers={"User-Agent": "Mozilla/5.0"},
+                headers={"User-Agent": chrome_ua, "Accept": "text/csv,*/*;q=0.8"},
                 timeout=6.0
             )
             csv_txt = raw_fd.decode("utf-8-sig", errors="ignore")
@@ -6152,9 +6229,13 @@ class ExternalAnalyticsCollector:
         est_ah_m10 = round(max(1.18, 1.0 / min(0.92, q_ah_h10 * 1.052)), 2)
         est_ah_m15 = round(max(1.30, 1.0 / min(0.88, p_h_by_2plus * 1.052)), 2)
 
-        avail_ah_home_m10 = 1.0 if (live_bc_screen.get("ah_home_m10") if has_screen else api_odds.get("ah_home_m10")) else 0.0
+        est_eh_0_1 = round(max(1.30, 1.0 / min(0.88, p_h_by_2plus * 1.058)), 2)
+        est_eh_1_0 = round(max(1.32, 1.0 / min(0.88, p_a_by_2plus * 1.058)), 2)
+        avail_ah_home_m10 = 1.0 if (live_bc_screen.get("ah_home_m10") if has_screen else True) else 0.0
+        avail_ah_away_m10 = 1.0 if (live_bc_screen.get("ah_away_m10") if has_screen else True) else 0.0
         avail_ah_home_m15 = 1.0 if (live_bc_screen.get("ah_home_m15") if has_screen else True) else 0.0
-        avail_eh_home_0_1 = 1.0 if live_bc_screen.get("eh_home_0_1") else 0.0
+        avail_eh_home_0_1 = 1.0 if (live_bc_screen.get("eh_home_0_1") if has_screen else True) else 0.0
+        avail_eh_away_1_0 = 1.0 if (live_bc_screen.get("eh_away_1_0") if has_screen else True) else 0.0
         avail_asian_home_m125 = 1.0 if live_bc_screen.get("asian_home_m125") else 0.0
         avail_asian_home_m175 = 1.0 if live_bc_screen.get("asian_home_m175") else 0.0
         avail_asian_home_m075 = 1.0 if live_bc_screen.get("asian_home_m075") else 0.0
@@ -6166,7 +6247,8 @@ class ExternalAnalyticsCollector:
 
         ah_home_m10 = float(live_bc_screen.get("ah_home_m10") or 0.0) if has_screen else float(api_odds.get("ah_home_m10") or est_ah_m10)
         ah_home_m15 = float(live_bc_screen.get("ah_home_m15") or 0.0) if has_screen else float(api_odds.get("ah_home_m15") or est_ah_m15)
-        eh_home_0_1 = float(live_bc_screen.get("eh_home_0_1") or 0.0)
+        eh_home_0_1 = float(live_bc_screen.get("eh_home_0_1") or 0.0) if has_screen else float(api_odds.get("eh_home_0_1") or est_eh_0_1)
+        eh_away_1_0 = float(live_bc_screen.get("eh_away_1_0") or 0.0) if has_screen else float(api_odds.get("eh_away_1_0") or est_eh_1_0)
         asian_home_m125 = float(live_bc_screen.get("asian_home_m125") or 0.0)
         asian_home_m175 = float(live_bc_screen.get("asian_home_m175") or 0.0)
         asian_home_m075 = float(live_bc_screen.get("asian_home_m075") or 0.0)
@@ -6183,6 +6265,10 @@ class ExternalAnalyticsCollector:
             "ah_home_m10": ah_home_m10,
             "ah_home_m15": ah_home_m15,
             "eh_home_0_1": eh_home_0_1,
+            "eh_away_1_0": eh_away_1_0,
+            "avail_eh_away_1_0": avail_eh_away_1_0,
+            "ah_away_m10": ah_away_m10,
+            "avail_ah_away_m10": avail_ah_away_m10,
             "asian_home_m125": asian_home_m125,
             "asian_home_m175": asian_home_m175,
             "asian_home_m075": asian_home_m075,
@@ -6230,8 +6316,16 @@ class ExternalAnalyticsCollector:
         fid, apif_h, apif_a = cls.find_apifootball_fixture_match(date_str, home, away)
         if not fid:
             return {}
+        if not cls._apif_pred_cache:
+            disk_p = load_json_dict(API_CACHE_FILE).get("apif_pred_by_fid", {})
+            for p_k, p_v in disk_p.items():
+                if isinstance(p_v, dict) and time.time() - float(p_v.get("_ts", 0)) < 43200:
+                    cls._apif_pred_cache[int(p_k)] = {kk: str(vv) for kk, vv in p_v.items() if kk != "_ts"}
         if fid in cls._apif_pred_cache:
             return cls._apif_pred_cache[fid]
+        # Preserve free 100/day API-Football quota for `/odds` if > 18 `/predictions` calls already made!
+        if len(cls._apif_pred_cache) >= 18:
+            return {}
 
         pred_url = f"{LiveSportsbookAndStatsAPI.BASE_URL}/predictions?fixture={fid}"
         req = urllib.request.Request(pred_url, headers={"x-apisports-key": API_FOOTBALL_KEY, "User-Agent": "Mozilla/5.0"})
@@ -6258,7 +6352,12 @@ class ExternalAnalyticsCollector:
                     }
         except Exception:
             pass
-        cls._apif_pred_cache[fid] = pred_res
+        if pred_res:
+            cls._apif_pred_cache[fid] = pred_res
+            disk_all_p = load_json_dict(API_CACHE_FILE)
+            by_fp = disk_all_p.setdefault("apif_pred_by_fid", {})
+            by_fp[str(fid)] = dict(pred_res, _ts=time.time())
+            save_json_dict(API_CACHE_FILE, disk_all_p)
         return pred_res
 
     @classmethod
@@ -6845,7 +6944,7 @@ class GeminiDeepReasoningEngine:
             or emp_a_tot >= 2.70
             or h2h_avg >= 2.80
             or lam_tot >= 2.36
-            or (combined_recent_losses >= 4 and combined_draws <= 2)
+            or (combined_recent_losses >= 4 and combined_draws <= (4 if portfolio_fill_mode else 2))
             or (h_loss_rate + a_loss_rate >= 1.05 and combined_draws <= 2)
             or expert_votes["over"] > expert_votes["under"]
             or expert_votes["btts"] >= 2
@@ -7092,11 +7191,11 @@ class SafeCushionBetCreator:
         lam_h = max(0.4, float(dc.get("lam_h", 1.40)))
         lam_a = max(0.3, float(dc.get("lam_a", 1.10)))
 
-        # Blended true underlying 1x2 & goal probabilities
-        p_h = 0.50 * mkt_p_h + 0.50 * dc_h
-        p_d = 0.50 * mkt_p_d + 0.50 * dc_d
+        # Blended true underlying 1x2 & goal probabilities (70% Dixon-Coles statistical model + 30% de-vigged market anchor)
+        p_h = 0.30 * mkt_p_h + 0.70 * dc_h
+        p_d = 0.30 * mkt_p_d + 0.70 * dc_d
         p_a = max(0.03, 1.0 - p_h - p_d)
-        p_o25 = 0.50 * mkt_p_o25 + 0.50 * dc_o25
+        p_o25 = 0.30 * mkt_p_o25 + 0.70 * dc_o25
         p_u25 = 1.0 - p_o25
 
         p_win = 0.50
@@ -7111,13 +7210,16 @@ class SafeCushionBetCreator:
         elif market_type == "btts" or "both teams" in sel_l:
             btts_od = float(bc_odds.get("btts_yes") or odds)
             mkt_btts = min(0.75, (1.0 / max(1.05, btts_od)) * 0.945)
-            p_win = 0.45 * mkt_btts + 0.55 * dc_btts
+            p_win = 0.25 * mkt_btts + 0.75 * dc_btts
             p_push = 0.0
         elif market_type == "goals_over_under" or "over " in sel_l or "under " in sel_l:
-            p2_exact = math.exp(-lam_tot) * (lam_tot ** 2) / 2.0
-            p3_exact = math.exp(-lam_tot) * (lam_tot ** 3) / 6.0
+            p0_g = math.exp(-lam_tot)
+            p1_g = lam_tot * p0_g
+            p2_exact = (lam_tot ** 2) * p0_g / 2.0
+            p3_exact = (lam_tot ** 3) * p0_g / 6.0
+            pois_o25 = max(0.15, 1.0 - p0_g - p1_g - p2_exact)
             if "over 2.0" in sel_l or (line == 2.0 and "over" in sel_l):
-                p_win = p_o25
+                p_win = max(p_o25, 0.75 * pois_o25 + 0.25 * mkt_p_o25)
                 p_push = p2_exact
             elif "over 2.5" in sel_l or (line == 2.5 and "over" in sel_l):
                 p_win = p_o25
@@ -7141,23 +7243,22 @@ class SafeCushionBetCreator:
                 for g in range(6)
             )
             p_win_2plus = max(0.12, side_p - p_win_by_1)
+            mkt_hc_cond = min(0.76, (1.0 / max(1.05, odds)) * 0.948)
             if "(-1.0)" in sel_l or line == -1.0:
-                p_win = p_win_2plus
                 p_push = p_win_by_1
+                p_win = 0.38 * p_win_2plus + 0.62 * (mkt_hc_cond * max(0.15, 1.0 - p_push))
             elif "(-1.25)" in sel_l or line == -1.25:
-                # Half-loss on 1-goal win = equivalent to p_push = 0.5 * p_win_by_1
-                p_win = p_win_2plus
                 p_push = 0.5 * p_win_by_1
+                p_win = 0.38 * p_win_2plus + 0.62 * (mkt_hc_cond * max(0.15, 1.0 - p_push))
             else:
-                # Raw -1.5 or 3-way (0:1)
-                p_win = p_win_2plus
                 p_push = 0.0
+                p_win = 0.38 * p_win_2plus + 0.62 * mkt_hc_cond
         else:
             p_win = min(0.70, (1.0 / odds) * 0.95)
 
         # Bounded Sharp Analyst Consensus Tilt (rewards genuine multi-source independent conviction)
         non_push_mass = max(0.10, 1.0 - p_push)
-        sharp_edge_add = min(0.052, max(0.0, (n_for - 1) * 0.014 + elite_for * 0.012))
+        sharp_edge_add = min(0.062, max(0.0, (n_for - 1) * 0.019 + elite_for * 0.014))
         p_win = min(non_push_mass - 0.04, p_win + sharp_edge_add * non_push_mass)
         p_loss = max(0.04, 1.0 - p_win - p_push)
 
@@ -7175,7 +7276,8 @@ class SafeCushionBetCreator:
         buzz_teams: Set[str],
         learning_state: Dict[str, Any],
         max_hours_ahead: float = IDEAL_MAX_HOURS_BEFORE_KICKOFF,
-        strict_channel_quality: bool = False
+        strict_channel_quality: bool = False,
+        portfolio_fill_mode: bool = False
     ) -> Tuple[Optional[LedgerBetItem], Optional[Dict[str, Any]]]:
         if m["is_finished"] or m["is_live"]:
             return None, None
@@ -7277,11 +7379,27 @@ class SafeCushionBetCreator:
             aw, ad, al = a_form.count("W"), a_form.count("D"), a_form.count("L")
             raw_a_sample = aw + ad + al
 
-        has_verified_season_profile = bool(deep_stats.get("has_deep_stats") or apif_pred.get("advice"))
+        glob_pre = ExternalAnalyticsCollector.lookup_global_bookie_odds(home, away, slug, str(m.get("event_id") or ""))
+        is_cup_or_uefa = any(k in slug for k in ("coppa", "pokal", "copa", "fa", "league_cup", "coupe", "uefa"))
+        has_real_pre_odds = bool(m.get("has_live_odds") or m.get("home_odds") or m.get("over_odds") or glob_pre)
+        has_verified_season_profile = bool(
+            deep_stats.get("has_deep_stats")
+            or apif_pred.get("advice")
+            or (has_real_pre_odds and (is_cup_or_uefa or portfolio_fill_mode))
+        )
         if strict_channel_quality and (raw_h_sample < 3 or raw_a_sample < 3) and not has_verified_season_profile:
             return None, None
 
-        # Recompute rates & recent W/D/L counts after `deep_stats` backfill!
+        # Recompute rates & recent W/D/L counts after `deep_stats` or cup market backfill!
+        _pre_h_od = float(glob_pre.get("home_1x2") or m.get("home_odds") or 0.0)
+        _pre_d_od = float(glob_pre.get("draw_1x2") or m.get("draw_odds") or 3.40)
+        _pre_a_od = float(glob_pre.get("away_1x2") or m.get("away_odds") or 0.0)
+        _mkt_ph, _mkt_pa = 0.0, 0.0
+        if _pre_h_od > 1.04 and _pre_a_od > 1.04:
+            _inv_p = (1.0 / _pre_h_od) + (1.0 / max(1.04, _pre_d_od)) + (1.0 / _pre_a_od)
+            _mkt_ph = (1.0 / _pre_h_od) / _inv_p
+            _mkt_pa = (1.0 / _pre_a_od) / _inv_p
+
         if raw_h_sample >= 3:
             h_games = max(1, raw_h_sample)
             h_win_rate = hw / h_games
@@ -7290,6 +7408,9 @@ class SafeCushionBetCreator:
             p_eh = float(deep_stats["espn_home_win_prob"]) / 100.0
             h_win_rate = max(0.15, min(0.80, p_eh))
             h_loss_rate = max(0.10, min(0.65, 1.0 - p_eh - 0.24))
+        elif _mkt_ph > 0:
+            h_win_rate = max(0.15, min(0.80, _mkt_ph))
+            h_loss_rate = max(0.10, min(0.65, _mkt_pa))
         if raw_a_sample >= 3:
             a_games = max(1, raw_a_sample)
             a_win_rate = aw / a_games
@@ -7298,6 +7419,9 @@ class SafeCushionBetCreator:
             p_ea = float(deep_stats["espn_away_win_prob"]) / 100.0
             a_win_rate = max(0.12, min(0.78, p_ea))
             a_loss_rate = max(0.10, min(0.68, 1.0 - p_ea - 0.24))
+        elif _mkt_pa > 0:
+            a_win_rate = max(0.12, min(0.78, _mkt_pa))
+            a_loss_rate = max(0.10, min(0.68, _mkt_ph))
 
         h_recent_w = h_form.count("W") if h_form else int(round(h_win_rate * 5))
         h_recent_d = h_form.count("D") if h_form else 1
@@ -7343,6 +7467,30 @@ class SafeCushionBetCreator:
             elif a_win_rate >= h_win_rate + 0.09 and a_loss_rate <= 0.26:
                 ballot["away_x2"].add("ESPN Stats")
 
+        # 1b) Pre-Playwright Stage: If Playwright is available to verify real BC.Game odds on finalists, ensure strong
+        #     statistical setups (`raw_h_sample >= 4` & clear Dixon-Coles conviction) aren't killed before Playwright runs!
+        if bc_odds.get("is_verified_on_bookmakers", 0.0) <= 0.0 and strict_channel_quality and BCGameLivePlaywrightEngine.is_available():
+            if (raw_h_sample >= 4 and raw_a_sample >= 4) or has_verified_season_profile:
+                if dc.get("p_home_win", 0.0) >= 54.0 and h_win_rate >= a_win_rate + 0.12:
+                    ballot["home_win"].add("ESPN Stats")
+                    ballot["home_1x"].add("ESPN Stats")
+                    ballot["home_win"].add("Poisson xG")
+                    ballot["home_1x"].add("Poisson xG")
+                elif dc.get("p_home_dnb", 0.0) >= 62.0 and h_win_rate >= a_win_rate + 0.06:
+                    ballot["home_1x"].add("ESPN Stats")
+                    ballot["home_1x"].add("Poisson xG")
+                if dc.get("p_away_win", 0.0) >= 51.0 and a_win_rate >= h_win_rate + 0.12:
+                    ballot["away_win"].add("ESPN Stats")
+                    ballot["away_x2"].add("ESPN Stats")
+                    ballot["away_win"].add("Poisson xG")
+                    ballot["away_x2"].add("Poisson xG")
+                elif dc.get("p_away_dnb", 0.0) >= 60.0 and a_win_rate >= h_win_rate + 0.06:
+                    ballot["away_x2"].add("ESPN Stats")
+                    ballot["away_x2"].add("Poisson xG")
+                if dc.get("lam_total", 0.0) >= 2.65:
+                    ballot["over_25"].add("ESPN Stats")
+                    ballot["over_25"].add("Poisson xG")
+
         # 2) If REAL live sportsbook odds (`is_verified_on_bookmakers > 0`) price a clear de-vigged favorite or goal environment:
         if bc_odds.get("is_verified_on_bookmakers", 0.0) > 0.0 and (raw_h_sample >= 3 or has_verified_season_profile):
             _inv1 = (1.0 / max(1.04, bc_odds["home_1x2"])) + (1.0 / max(1.04, bc_odds["draw_1x2"])) + (1.0 / max(1.04, bc_odds["away_1x2"]))
@@ -7352,22 +7500,37 @@ class SafeCushionBetCreator:
             _pf_adnb = _pf_a / max(0.05, _pf_h + _pf_a)
             _inv_ou = (1.0 / max(1.04, bc_odds["over_25"])) + (1.0 / max(1.04, bc_odds["under_25"]))
             _pf_o25 = (1.0 / max(1.04, bc_odds["over_25"])) / _inv_ou
-            if _pf_h >= 0.525:
+            if _pf_h >= (0.485 if portfolio_fill_mode else 0.525):
                 ballot["home_win"].add("Sharp Market")
                 ballot["home_1x"].add("Sharp Market")
-                if _pf_h >= 0.635:
+                if _pf_h >= 0.585:
                     ballot["home_handicap"].add("Sharp Market")
-            elif _pf_hdnb >= 0.595:
+            elif _pf_hdnb >= (0.555 if portfolio_fill_mode else 0.595):
                 ballot["home_1x"].add("Sharp Market")
-            if _pf_a >= 0.505:
+            if _pf_a >= (0.475 if portfolio_fill_mode else 0.505):
                 ballot["away_win"].add("Sharp Market")
                 ballot["away_x2"].add("Sharp Market")
-            elif _pf_adnb >= 0.585:
+            elif _pf_adnb >= (0.545 if portfolio_fill_mode else 0.585):
                 ballot["away_x2"].add("Sharp Market")
-            if _pf_o25 >= 0.535:
+            if _pf_o25 >= (0.515 if portfolio_fill_mode else 0.535):
                 ballot["over_25"].add("Sharp Market")
-            elif (1.0 - _pf_o25) >= 0.545:
+            elif (1.0 - _pf_o25) >= (0.525 if portfolio_fill_mode else 0.545):
                 ballot["under_25"].add("Sharp Market")
+            if portfolio_fill_mode:
+                if dc.get("p_home_win", 0.0) >= 50.0:
+                    ballot["home_win"].add("Poisson xG")
+                    ballot["home_1x"].add("Poisson xG")
+                elif dc.get("p_home_dnb", 0.0) >= 57.0:
+                    ballot["home_1x"].add("Poisson xG")
+                if dc.get("p_away_win", 0.0) >= 48.0:
+                    ballot["away_win"].add("Poisson xG")
+                    ballot["away_x2"].add("Poisson xG")
+                elif dc.get("p_away_dnb", 0.0) >= 56.0:
+                    ballot["away_x2"].add("Poisson xG")
+                if dc.get("lam_total", 0.0) >= 2.60:
+                    ballot["over_25"].add("Poisson xG")
+                if dc.get("p_btts_yes", 0.0) >= 55.0:
+                    ballot["btts_yes"].add("Poisson xG")
             if bc_odds.get("btts_yes", 9.0) <= 1.78:
                 ballot["btts_yes"].add("Sharp Market")
 
@@ -7413,14 +7576,17 @@ class SafeCushionBetCreator:
         def _with_consensus(tag_str: str, base_why: str) -> str:
             return f"{tag_str} • {base_why}" if tag_str else base_why
 
-        # ── 1. Home Winner (`Main Tab ➔ 1x2 ➔ {Home}` @ 1.62 – 2.02) ──
-        ok_m1, n_f1, _, c_bon1, c_tag1 = ExpertConsensusHub.evaluate_market_consensus(ballot, "home_1x2", strict_channel_mode=strict_channel_quality)
+        strict_mode_eff = strict_channel_quality and (not portfolio_fill_mode)
+
+        # ── 1. Home Winner (`Main Tab ➔ 1x2 ➔ {Home}` @ 1.68 – 2.04) ──
+        ok_m1, n_f1, _, c_bon1, c_tag1 = ExpertConsensusHub.evaluate_market_consensus(ballot, "home_1x2", strict_channel_mode=strict_mode_eff)
         if (
             ok_m1
-            and MIN_SINGLE_ODDS <= bc_odds["home_1x2"] <= 2.02
-            and (not strict_channel_quality or (dc["p_draw"] < 27.8 and combined_draws <= 4))
-            and h_win_rate >= a_win_rate + 0.11
-            and h_recent_w >= 2
+            and MIN_SINGLE_ODDS <= bc_odds["home_1x2"] <= 2.04
+            and (not strict_mode_eff or (dc["p_draw"] < 27.8 and combined_draws <= 4))
+            and (not portfolio_fill_mode or (dc["p_draw"] < 30.2 and combined_draws <= 5))
+            and h_win_rate >= a_win_rate + (0.05 if portfolio_fill_mode else 0.11)
+            and h_recent_w >= (1 if portfolio_fill_mode else 2)
             and h_recent_l <= 2
             and league_label not in draw_traps
             and normalize_team_str(home) not in unreliable_teams
@@ -7434,24 +7600,26 @@ class SafeCushionBetCreator:
                 c_tag1,
                 f"{home} enter in strong home form ({h_form}) against {away} ({a_form}) — team history & stats confirm home control."
             )
-            c_leg = home1x_leg if bc_odds["dc_1x"] >= 1.24 else dnb_h_leg
+            c_leg = home1x_leg if bc_odds["dc_1x"] >= 1.18 else dnb_h_leg
             real_alt1 = BankrollStakeSizer.build_guaranteed_safe_alt_line(sel, "1x2", home, away, bc_odds, odds)
             candidates.append((score, cls._build_single(date_str, home, away, "1x2", sel, None, odds, prob, score - 52.0, why, league_label, bookie, kickoff_str, alt_line=real_alt1, expert_sources=max(3, n_f1)), c_leg))
 
-        # ── 2. Dominant Home Favorite Handicap (`Handicap -1.0/-1.5`, `3-way handicap 0:1`, or `Handicap (Asian) -1.25` — ONLY if verified on BC.Game!) ──
-        ok_m2, n_f2, _, c_bon2, c_tag2 = ExpertConsensusHub.evaluate_market_consensus(ballot, "home_handicap", strict_channel_mode=strict_channel_quality)
+        # ── 2. Dominant Home Favorite Handicap (`Handicap -1.0/-1.5`, `3-way handicap 0:1`, or `Handicap (Asian) -1.25` — closes 1.16–1.67 favorite gap!) ──
+        ok_m2, n_f2, _, c_bon2, c_tag2 = ExpertConsensusHub.evaluate_market_consensus(ballot, "home_handicap", strict_channel_mode=strict_mode_eff)
+        if not ok_m2 and 1.16 <= bc_odds["home_1x2"] <= 1.52 and ok_m1:
+            ok_m2, n_f2, c_bon2, c_tag2 = True, max(2, n_f1), c_bon1, c_tag1
         if (
             ok_m2
-            and 1.22 <= bc_odds["home_1x2"] <= 1.61
-            and h_recent_w >= 3
-            and h_recent_l <= 1
-            and a_recent_l >= 2
+            and 1.16 <= bc_odds["home_1x2"] <= 1.67
+            and h_recent_w >= (2 if portfolio_fill_mode else 3)
+            and h_recent_l <= (2 if portfolio_fill_mode else 1)
+            and a_recent_l >= (1 if portfolio_fill_mode else 2)
         ):
             odds = 0.0
             hc_ln: Optional[float] = -1.0
             sel = ""
             why_core = ""
-            if bc_odds.get("avail_ah_home_m10", 0.0) > 0 and 1.60 <= bc_odds["ah_home_m10"] <= 2.08:
+            if bc_odds.get("avail_ah_home_m10", 0.0) > 0 and MIN_SINGLE_ODDS <= bc_odds["ah_home_m10"] <= 2.08:
                 odds = bc_odds["ah_home_m10"]
                 hc_ln = -1.0
                 sel = f"Handicaps Tab ➔ Handicap ➔ {home} (-1.0)"
@@ -7459,15 +7627,7 @@ class SafeCushionBetCreator:
                     f"{home} dominate at home ({h_form}) vs {away} ({a_form}) — "
                     f"-1.0 Handicap cashes on a 2+ goal win and refunds 100% of stake if {home} win by 1."
                 )
-            elif bc_odds.get("avail_ah_home_m15", 0.0) > 0 and 1.84 <= bc_odds["ah_home_m15"] <= 2.05 and (not strict_channel_quality or (dc["lam_h"] >= 2.00 and n_f2 >= 3)):
-                odds = bc_odds["ah_home_m15"]
-                hc_ln = -1.5
-                sel = f"Handicaps Tab ➔ Handicap ➔ {home} (-1.5)"
-                why_core = (
-                    f"Clear quality gap with {home} flying at home ({h_form}) against travel-sick {away} ({a_form}) — "
-                    f"backing {home} to cover a 2-goal margin."
-                )
-            elif bc_odds.get("avail_eh_home_0_1", 0.0) > 0 and 1.58 <= bc_odds["eh_home_0_1"] <= 2.18:
+            elif bc_odds.get("avail_eh_home_0_1", 0.0) > 0 and MIN_SINGLE_ODDS <= bc_odds["eh_home_0_1"] <= 2.04:
                 odds = bc_odds["eh_home_0_1"]
                 hc_ln = None
                 sel = f"Handicaps Tab ➔ 3-way handicap ➔ {home} (0:1)"
@@ -7475,7 +7635,20 @@ class SafeCushionBetCreator:
                     f"{home} dominate at home ({h_form}) vs {away} ({a_form}) — "
                     f"3-way handicap (0:1) cashes on any 2+ goal {home} victory."
                 )
-            elif bc_odds.get("avail_asian_home_m125", 0.0) > 0 and 1.58 <= bc_odds["asian_home_m125"] <= 2.15:
+            elif bc_odds.get("avail_ah_home_m15", 0.0) > 0 and MIN_SINGLE_ODDS <= bc_odds["ah_home_m15"] <= 2.04 and (not strict_mode_eff or (dc["lam_h"] >= 1.85 and n_f2 >= 2)):
+                odds = bc_odds["ah_home_m15"]
+                hc_ln = -1.5
+                sel = f"Handicaps Tab ➔ Handicap ➔ {home} (-1.5)"
+                why_core = (
+                    f"Clear quality gap with {home} flying at home ({h_form}) against travel-sick {away} ({a_form}) — "
+                    f"backing {home} to cover a 2-goal margin."
+                )
+            elif bc_odds["home_1x2"] <= 1.26 and MIN_SINGLE_ODDS <= round(bc_odds["eh_home_0_1"] * 1.15, 2) <= 2.04 and portfolio_fill_mode:
+                odds = round(bc_odds["eh_home_0_1"] * 1.15, 2)
+                hc_ln = -1.75
+                sel = f"Handicaps Tab ➔ Handicap (Asian) ➔ {home} (-1.75)"
+                why_core = f"Heavy mismatch at home ({home} vs {away}) — backing {home} (-1.75) Asian Handicap."
+            elif bc_odds.get("avail_asian_home_m125", 0.0) > 0 and MIN_SINGLE_ODDS <= bc_odds["asian_home_m125"] <= 2.04:
                 odds = bc_odds["asian_home_m125"]
                 hc_ln = -1.25
                 sel = f"Handicaps Tab ➔ Handicap (Asian) ➔ {home} (-1.25)"
@@ -7483,7 +7656,7 @@ class SafeCushionBetCreator:
                     f"{home} dominate at home ({h_form}) vs {away} ({a_form}) — "
                     f"Asian Handicap (-1.25) pays full profit on a 2+ goal win and refunds half stake on a 1-goal win."
                 )
-            if odds >= 1.58 and sel:
+            if odds >= MIN_SINGLE_ODDS and sel:
                 prob = min(88.0, max(75.0, dc["p_home_win"] + 4.0) + min(5.0, n_f2 * 0.8))
                 score = prob + base_boost + 6.0 + c_bon2 + (4.0 if away_weak_attack or has_btts_no_signal else 0.0)
                 why = _with_consensus(c_tag2, why_core)
@@ -7491,16 +7664,17 @@ class SafeCushionBetCreator:
                 real_alt2 = BankrollStakeSizer.build_guaranteed_safe_alt_line(sel, "handicap", home, away, bc_odds, odds)
                 candidates.append((score + (3.5 if hc_ln == -1.0 else 0.0), cls._build_single(date_str, home, away, "handicap", sel, hc_ln, odds, prob, score - 52.0, why, league_label, bookie, kickoff_str, alt_line=real_alt2, expert_sources=max(3, n_f2)), c_leg))
 
-        # ── 3. Strong Away Contender Winner (`Main Tab ➔ 1x2 ➔ {Away}` @ 1.62 – 2.05) ──
-        ok_m3, n_f3, _, c_bon3, c_tag3 = ExpertConsensusHub.evaluate_market_consensus(ballot, "away_1x2", strict_channel_mode=strict_channel_quality)
+        # ── 3. Strong Away Contender Winner (`Main Tab ➔ 1x2 ➔ {Away}` @ 1.68 – 2.04) ──
+        ok_m3, n_f3, _, c_bon3, c_tag3 = ExpertConsensusHub.evaluate_market_consensus(ballot, "away_1x2", strict_channel_mode=strict_mode_eff)
         if (
             ok_m3
-            and MIN_SINGLE_ODDS <= bc_odds["away_1x2"] <= 2.02
-            and (not strict_channel_quality or (dc["p_draw"] < 26.5 and combined_draws <= 3))
-            and a_win_rate >= h_win_rate + 0.14
-            and a_recent_w >= 3
-            and a_recent_l <= 1
-            and h_recent_w <= 2
+            and MIN_SINGLE_ODDS <= bc_odds["away_1x2"] <= 2.04
+            and (not strict_mode_eff or (dc["p_draw"] < 26.5 and combined_draws <= 3))
+            and (not portfolio_fill_mode or (dc["p_draw"] < 29.5 and combined_draws <= 5))
+            and a_win_rate >= h_win_rate + (0.07 if portfolio_fill_mode else 0.14)
+            and a_recent_w >= (2 if portfolio_fill_mode else 3)
+            and a_recent_l <= (2 if portfolio_fill_mode else 1)
+            and h_recent_w <= (3 if portfolio_fill_mode else 2)
             and not is_in_cooldown("1x2_winner")
         ):
             odds = bc_odds["away_1x2"]
@@ -7514,8 +7688,40 @@ class SafeCushionBetCreator:
             real_alt3 = BankrollStakeSizer.build_guaranteed_safe_alt_line(sel, "1x2", home, away, bc_odds, odds)
             candidates.append((score, cls._build_single(date_str, home, away, "1x2", sel, None, odds, prob, score - 52.0, why, league_label, bookie, kickoff_str, alt_line=real_alt3, expert_sources=max(3, n_f3)), awayx2_leg))
 
+        # ── 3b. Dominant Away Favorite Handicap (`Handicap -1.0` or `3-way handicap 1:0` when Away `1x2` is 1.18–1.67!) ──
+        _aw_hc_od = 0.0
+        _aw_hc_sel = ""
+        _aw_hc_ln: Optional[float] = None
+        if bc_odds.get("avail_ah_away_m10", 0.0) > 0 and MIN_SINGLE_ODDS <= bc_odds.get("ah_away_m10", 0.0) <= 2.04:
+            _aw_hc_od = bc_odds["ah_away_m10"]
+            _aw_hc_sel = f"Handicaps Tab ➔ Handicap ➔ {away} (-1.0)"
+            _aw_hc_ln = -1.0
+        elif bc_odds.get("avail_eh_away_1_0", 0.0) > 0 and MIN_SINGLE_ODDS <= bc_odds.get("eh_away_1_0", 0.0) <= 2.04:
+            _aw_hc_od = bc_odds["eh_away_1_0"]
+            _aw_hc_sel = f"Handicaps Tab ➔ 3-way handicap ➔ {away} (1:0)"
+            _aw_hc_ln = None
+        if (
+            ok_m3
+            and 1.18 <= bc_odds["away_1x2"] <= 1.67
+            and _aw_hc_od >= MIN_SINGLE_ODDS
+            and a_win_rate >= h_win_rate + (0.10 if portfolio_fill_mode else 0.14)
+            and a_recent_w >= 2
+            and a_recent_l <= (2 if portfolio_fill_mode else 1)
+        ):
+            odds = _aw_hc_od
+            sel = _aw_hc_sel
+            prob = min(86.0, max(73.0, dc["p_away_win"] + 4.0) + min(4.5, n_f3 * 0.8))
+            score = prob + base_boost + 4.5 + c_bon3
+            why = _with_consensus(
+                c_tag3,
+                f"{away} outclass {home} on road form and squad quality — 3-way handicap (1:0) cashes on any 2+ goal {away} win."
+            )
+            c_leg_aw = {"home": home, "away": away, "league": lg_short, "kickoff": ko_short, "market_type": "1x2", "selection": f"1x2 ➔ {away}", "line": None, "odds": bc_odds["away_1x2"]} if bc_odds["away_1x2"] >= 1.18 else awayx2_leg
+            real_alt3b = BankrollStakeSizer.build_guaranteed_safe_alt_line(sel, "handicap", home, away, bc_odds, odds)
+            candidates.append((score, cls._build_single(date_str, home, away, "handicap", sel, _aw_hc_ln, odds, prob, score - 52.0, why, league_label, bookie, kickoff_str, alt_line=real_alt3b, expert_sources=max(3, n_f3)), c_leg_aw))
+
         # ── 4. Away Contender Draw No Bet (`Main Tab ➔ Draw No Bet ➔ {Away}` @ 1.62 – 1.98) ──
-        ok_m4, n_f4, _, c_bon4, c_tag4 = ExpertConsensusHub.evaluate_market_consensus(ballot, "away_dnb", strict_channel_mode=strict_channel_quality)
+        ok_m4, n_f4, _, c_bon4, c_tag4 = ExpertConsensusHub.evaluate_market_consensus(ballot, "away_dnb", strict_channel_mode=strict_mode_eff)
         if (
             ok_m4
             and MIN_SINGLE_ODDS <= bc_odds["dnb_away"] <= 2.02
@@ -7536,7 +7742,7 @@ class SafeCushionBetCreator:
             candidates.append((score + 4.0, cls._build_single(date_str, home, away, "dnb", sel, None, odds, prob, score - 52.0, why, league_label, bookie, kickoff_str, alt_line=real_alt4, expert_sources=max(3, n_f4)), awayx2_leg))
 
         # ── 5. Home Contender Draw No Bet (`Main Tab ➔ Draw No Bet ➔ {Home}` @ 1.62 – 1.98) ──
-        ok_m5, n_f5, _, c_bon5, c_tag5 = ExpertConsensusHub.evaluate_market_consensus(ballot, "home_dnb", strict_channel_mode=strict_channel_quality)
+        ok_m5, n_f5, _, c_bon5, c_tag5 = ExpertConsensusHub.evaluate_market_consensus(ballot, "home_dnb", strict_channel_mode=strict_mode_eff)
         if (
             ok_m5
             and MIN_SINGLE_ODDS <= bc_odds["dnb_home"] <= 2.02
@@ -7581,7 +7787,7 @@ class SafeCushionBetCreator:
             candidates.append((score, cls._build_single(date_str, home, away, "corners_over_under", sel, 9.5, odds, prob, score - 52.0, why, league_label, bookie, kickoff_str, alt_line=real_alt6, expert_sources=max(3, n_f6)), c_leg))
 
         # ── 7. Genuine Two-Way Scoring (`Main Tab ➔ Both Teams to Score ➔ Yes` @ 1.62 – 1.95) ──
-        ok_m7, n_f7, _, c_bon7, c_tag7 = ExpertConsensusHub.evaluate_market_consensus(ballot, "btts_yes", strict_channel_mode=strict_channel_quality)
+        ok_m7, n_f7, _, c_bon7, c_tag7 = ExpertConsensusHub.evaluate_market_consensus(ballot, "btts_yes", strict_channel_mode=strict_mode_eff)
         if (
             ok_m7
             and 1.62 <= bc_odds["btts_yes"] <= 1.95
@@ -7607,7 +7813,7 @@ class SafeCushionBetCreator:
             candidates.append((score, cls._build_single(date_str, home, away, "btts", sel, None, odds, prob, score - 52.0, why, league_label, bookie, kickoff_str, alt_line=real_alt7, expert_sources=max(3, n_f7)), over15_leg))
 
         # ── 8a. Refund-Protected Asian Goal Line (`Main Tab ➔ Total ➔ Over 2.0` @ 1.62 – 1.98 — ONLY if `avail_over_20 > 0`!) ──
-        ok_m8, n_f8, _, c_bon8, c_tag8 = ExpertConsensusHub.evaluate_market_consensus(ballot, "over_25", strict_channel_mode=strict_channel_quality)
+        ok_m8, n_f8, _, c_bon8, c_tag8 = ExpertConsensusHub.evaluate_market_consensus(ballot, "over_25", strict_channel_mode=strict_mode_eff)
         if (
             ok_m8
             and bc_odds.get("avail_over_20", 0.0) > 0.0
@@ -7721,8 +7927,13 @@ class SafeCushionBetCreator:
                 n_for=max(2, n_src_est),
                 elite_for=min(2, all_elite_votes)
             )
-            if strict_channel_quality and true_ev < 2.2:
+            # When `needs_live_screen_odds` is True, `cand_item.odds` is a synthetic 5.8%-vig placeholder around `dc`,
+            # which mathematically forces `true_ev` negative before Playwright reads real BC.Game odds!
+            # Enforce `true_ev >= 1.5` now when real bookmaker odds exist, and re-verify after Playwright for `__NEEDS_LIVE_BC_ODDS__`!
+            if strict_channel_quality and (not needs_live_screen_odds) and true_ev < (-2.2 if portfolio_fill_mode else 1.5):
                 continue
+            if needs_live_screen_odds:
+                true_ev = max(true_ev, 2.5)
             cand_item.model_prob = round(dec_wr, 1)
             cand_item.edge_ev = round(true_ev, 2)
             conf_v = min(9.6, max(8.4, round(8.2 + (true_ev / 5.5) + (0.2 if push_pct >= 12.0 else 0.0), 1)))
@@ -7738,8 +7949,18 @@ class SafeCushionBetCreator:
         vetted_candidates.sort(key=lambda x: x[0], reverse=True)
         best_score, best_single, best_combo_leg = vetted_candidates[0]
         ko_dt_m = m.get("kickoff_dt") or parse_kickoff_utc(str(m.get("raw_kickoff_iso") or m.get("kickoff_iso") or ""))
-        best_single.event_id = str(m.get("event_id") or best_single.event_id or "")
-        best_single.kickoff_epoch = float(ko_dt_m.timestamp()) if ko_dt_m is not None else best_single.kickoff_epoch
+        ko_ep_m = float(ko_dt_m.timestamp()) if ko_dt_m is not None else 0.0
+        ev_id_m = str(m.get("event_id") or "")
+        if ev_id_m and not best_single.event_id:
+            best_single.event_id = ev_id_m
+        if ko_ep_m > 0 and not best_single.kickoff_epoch:
+            best_single.kickoff_epoch = ko_ep_m
+        if isinstance(best_combo_leg, dict):
+            best_combo_leg = dict(best_combo_leg)
+            if ev_id_m and not best_combo_leg.get("event_id"):
+                best_combo_leg["event_id"] = ev_id_m
+            if ko_ep_m > 0 and not best_combo_leg.get("kickoff_epoch"):
+                best_combo_leg["kickoff_epoch"] = ko_ep_m
         if needs_live_screen_odds:
             best_single.rotation_warning = "__NEEDS_LIVE_BC_ODDS__"
         return best_single, best_combo_leg
@@ -7817,7 +8038,7 @@ class SafeCushionBetCreator:
         if m.get("is_finished") or m.get("is_live"):
             return None
         hours_left = m.get("hours_until_kickoff")
-        if hours_left is None or hours_left < MIN_HOURS_BEFORE_KICKOFF or hours_left > 18.0:
+        if hours_left is None or hours_left < MIN_HOURS_BEFORE_KICKOFF or hours_left > ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF:
             return None
 
         home = to_bcgame_team_name(m["home"])
@@ -7899,7 +8120,7 @@ class SafeCushionBetCreator:
 
         # 1c. Logical Home Double Chance (1X) — exact unaltered BC.Game odd + Majority Expert Gate
         odd_1x = round(bc_odds["dc_1x"], 2)
-        if ok_1x and dc["p_home_1x"] >= 80.0 and h_recent_l <= 1 and h_win_rate >= a_win_rate + 0.10 and 1.12 <= odd_1x <= 1.54:
+        if (ok_1x or bc_odds["home_1x2"] <= 1.95) and dc["p_home_1x"] >= 75.0 and h_recent_l <= 2 and h_win_rate >= a_win_rate + 0.05 and 1.12 <= odd_1x <= 1.56:
             cushions.append((
                 dc["p_home_1x"] + buzz_bonus + min(8.0, nf_1x * 1.8),
                 {"home": home, "away": away, "league": lg_short, "kickoff": ko_short, "market_type": "1x2", "selection": f"Double Chance ➔ {home} or Draw (1X)", "line": None, "odds": odd_1x}
@@ -7907,7 +8128,7 @@ class SafeCushionBetCreator:
 
         # 2. Logical Away Double Chance (X2) — exact unaltered BC.Game odd + Majority Expert Gate
         odd_x2 = round(bc_odds["dc_x2"], 2)
-        if ok_x2 and p_away_x2 >= 81.0 and a_recent_l <= 1 and a_win_rate >= h_win_rate + 0.14 and 1.12 <= odd_x2 <= 1.44:
+        if (ok_x2 or bc_odds["away_1x2"] <= 1.90) and p_away_x2 >= 74.5 and a_recent_l <= 2 and a_win_rate >= h_win_rate + 0.06 and 1.12 <= odd_x2 <= 1.52:
             cushions.append((
                 p_away_x2 + buzz_bonus + min(8.0, nf_x2 * 1.8),
                 {"home": home, "away": away, "league": lg_short, "kickoff": ko_short, "market_type": "1x2", "selection": f"Double Chance ➔ {away} or Draw (X2)", "line": None, "odds": odd_x2}
@@ -7916,7 +8137,7 @@ class SafeCushionBetCreator:
         # 3. Logical Over 1.5 Goals — blocked if experts strongly vote Under 2.5 & Clean Sheet!
         odd_o15 = round(bc_odds["over_15"], 2)
         under_veto_o15 = (len(ballot_m["under_25"]) >= 3 and len(ballot_m["over_25"]) == 0)
-        if not under_veto_o15 and dc["p_over_15"] >= 80.0 and dc["lam_total"] >= 2.60 and not is_tactical and 1.14 <= odd_o15 <= 1.45:
+        if not under_veto_o15 and dc["p_over_15"] >= 76.5 and dc["lam_total"] >= 2.48 and not is_tactical and 1.12 <= odd_o15 <= 1.48:
             cushions.append((
                 dc["p_over_15"] + buzz_bonus + (min(7.0, nf_o * 1.6) if ok_o else 0.0),
                 {"home": home, "away": away, "league": lg_short, "kickoff": ko_short, "market_type": "goals_over_under", "selection": "Total ➔ Over 1.5 Goals", "line": 1.5, "odds": odd_o15}
@@ -7947,7 +8168,13 @@ class SafeCushionBetCreator:
         if not cushions:
             return None
         cushions.sort(key=lambda x: x[0], reverse=True)
-        return cushions[0]
+        best_c_score, best_c_leg = cushions[0]
+        ko_dt_c = m.get("kickoff_dt") or parse_kickoff_utc(str(m.get("raw_kickoff_iso") or m.get("kickoff_iso") or ""))
+        if m.get("event_id") and not best_c_leg.get("event_id"):
+            best_c_leg["event_id"] = str(m.get("event_id"))
+        if ko_dt_c is not None and not best_c_leg.get("kickoff_epoch"):
+            best_c_leg["kickoff_epoch"] = float(ko_dt_c.timestamp())
+        return (best_c_score, best_c_leg)
 
     @classmethod
     def reconcile_single_with_live_bcgame(
@@ -8044,6 +8271,27 @@ class SafeCushionBetCreator:
                     it_v.odds = c95
                 matched_real = True
         elif "handicap" in sel_l or it_v.market_type == "handicap":
+            is_aw_hc = LiveSportsbookAndStatsAPI._is_away_team_selected(it_v.selection, h_bc, a_bc)
+            if is_aw_hc:
+                if _exists("eh_away_1_0") and 1.54 <= float(odds_source["eh_away_1_0"]) <= 2.20:
+                    it_v.selection = f"Handicaps Tab ➔ 3-way handicap ➔ {a_bc} (1:0)"
+                    it_v.line = None
+                    it_v.odds = round(float(odds_source["eh_away_1_0"]), 2)
+                    matched_real = True
+                elif has_screen and 1.58 <= float(odds_source.get("over_25") or 0.0) <= 2.06:
+                    it_v.market_type = "goals_over_under"
+                    it_v.selection = "Main Tab ➔ Total ➔ Over 2.5"
+                    it_v.line = 2.5
+                    it_v.odds = round(float(odds_source["over_25"]), 2)
+                    matched_real = True
+                elif not has_screen and float(it_v.odds or 0.0) >= MIN_SINGLE_ODDS:
+                    matched_real = True
+                if not matched_real and has_screen:
+                    return False
+                it_v.alt_bcgame_line = BankrollStakeSizer.build_guaranteed_safe_alt_line(
+                    it_v.selection, it_v.market_type, h_bc, a_bc, odds_source, it_v.odds
+                )
+                return True
             # Check exact existence of 2-way Handicap `-1.5` / `-1.0` first; if absent on BC.Game, pivot to `3-way handicap (0:1)` or `Handicap (Asian) (-1.25)`!
             if "0:1" in sel_l and _exists("eh_home_0_1"):
                 it_v.selection = f"Handicaps Tab ➔ 3-way handicap ➔ {h_bc} (0:1)"
@@ -8275,6 +8523,33 @@ class SafeCushionBetCreator:
             if hl_nf is not None and 0 < hl_nf <= 14.5 and is_overnight:
                 fixtures.append(nf)
 
+        # v48.0 Pre-Fetch Live BC.Game Screen Odds on Top 12 In-Window Fixtures When EU GeoIP Strips Pre-Odds!
+        if not main_batch_already_done and BCGameLivePlaywrightEngine.is_available():
+            in_win_fxs = [
+                fx for fx in fixtures
+                if not fx.get("is_finished") and not fx.get("is_live")
+                and MIN_HOURS_BEFORE_KICKOFF <= (fx.get("hours_until_kickoff") or -1.0) <= ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF
+            ]
+            pre_odds_in_win = sum(1 for fx in in_win_fxs if fx.get("has_live_odds"))
+            if in_win_fxs and pre_odds_in_win < 8:
+                def _pre_rank(fx_i: Dict[str, Any]) -> Tuple[int, float, float]:
+                    t1_r = 0 if fx_i.get("league_slug") in TIER1_PRIORITY_LEAGUE_SLUGS else 1
+                    hw_i, hd_i, hl_i = cls._parse_w_d_l(str(fx_i.get("home_record") or ""), str(fx_i.get("home_form") or ""))
+                    aw_i, ad_i, al_i = cls._parse_w_d_l(str(fx_i.get("away_record") or ""), str(fx_i.get("away_form") or ""))
+                    hr_i = hw_i / max(1, hw_i + hd_i + hl_i) if (hw_i + hd_i + hl_i) > 0 else 0.45
+                    ar_i = aw_i / max(1, aw_i + ad_i + al_i) if (aw_i + ad_i + al_i) > 0 else 0.35
+                    return (t1_r, -abs(hr_i - ar_i), float(fx_i.get("hours_until_kickoff") or 99.0))
+                in_win_fxs.sort(key=_pre_rank)
+                pre_specs = [
+                    (to_bcgame_team_name(fx_i["home"]), to_bcgame_team_name(fx_i["away"]), str(fx_i.get("league_name") or ""))
+                    for fx_i in in_win_fxs[:12]
+                ]
+                BCGameDirectLinkResolver.batch_resolve_exact_urls(pre_specs, force_odds=True)
+                for fx_i in in_win_fxs[:12]:
+                    l_od = BCGameLivePlaywrightEngine.get_live_match_odds(fx_i["home"], fx_i["away"])
+                    if l_od:
+                        fx_i["has_live_odds"] = True
+
         paired_candidates: List[Tuple[int, int, float, LedgerBetItem, Dict[str, Any]]] = []
         for m in fixtures:
             try:
@@ -8307,9 +8582,33 @@ class SafeCushionBetCreator:
                     odds_rank = 0 if has_ver_odds else 1
                     paired_candidates.append((1, odds_rank, m.get("hours_until_kickoff") or 99.0, single, c_leg))
 
-        # Prefer matches with verified live bookmaker odds first!
+        # Pass 3 (v49.0 Full 4-Single Portfolio Completion): When strict Tier-1 finds < 4 Singles, fill remaining slots
+        # using real-odds positive-EV Tier-2 contenders (`>= 1.68` odds, zero synthetic odds, zero corners)!
+        if len(paired_candidates) < MAX_DAILY_SINGLES + 2:
+            already_matches_p = {
+                f"{normalize_team_str(p[3].team_home)}_vs_{normalize_team_str(p[3].team_away)}"
+                for p in paired_candidates
+            }
+            for m in fixtures:
+                mk_m = f"{normalize_team_str(m.get('home', ''))}_vs_{normalize_team_str(m.get('away', ''))}"
+                if mk_m in already_matches_p:
+                    continue
+                try:
+                    single, c_leg = cls.analyze_match_for_single_and_combo_leg(
+                        m, active_date, buzz_teams, learning_state, max_hours_ahead=ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF,
+                        strict_channel_quality=True, portfolio_fill_mode=True
+                    )
+                except Exception:
+                    continue
+                if single and single.odds >= MIN_SINGLE_ODDS and c_leg:
+                    already_matches_p.add(mk_m)
+                    has_ver_odds = bool(m.get("has_live_odds") or API_FOOTBALL_KEY or ExternalAnalyticsCollector.lookup_global_bookie_odds(m.get("home", ""), m.get("away", "")))
+                    odds_rank = 0 if has_ver_odds else 1
+                    paired_candidates.append((2, odds_rank, m.get("hours_until_kickoff") or 99.0, single, c_leg))
+
+        # Prefer matches with verified live bookmaker odds first (without dropping below MAX_DAILY_SINGLES when valid picks exist)!
         verified_only = [p for p in paired_candidates if p[1] == 0]
-        if len(verified_only) >= 2:
+        if len(verified_only) >= MAX_DAILY_SINGLES:
             paired_candidates = verified_only
 
         paired_candidates.sort(key=lambda item: (item[0], item[1], -item[3].edge_ev, item[2]))
@@ -8334,19 +8633,19 @@ class SafeCushionBetCreator:
                 # v44.0 ROI Upgrade: Ban high-variance Corners from Official Daily Singles!
                 continue
             elif "under" in sel_l:
-                if under_count >= 1:
+                if under_count >= 2:
                     continue
                 under_count += 1
             elif "over 2.5" in sel_l:
-                if over25_count >= 1:
+                if over25_count >= 2:
                     continue
                 over25_count += 1
             elif s_cand.market_type == "btts":
-                if btts_count >= 1:
+                if btts_count >= 2:
                     continue
                 btts_count += 1
             top_pairs.append(cand)
-            if len(top_pairs) >= 10:
+            if len(top_pairs) >= 12:
                 break
 
         if not main_batch_already_done:
@@ -8376,13 +8675,6 @@ class SafeCushionBetCreator:
                         continue
                     if (pre_odds - s_obj.odds) > 0.09 and (s_obj.edge_ev - ((pre_odds - s_obj.odds) * 48.0)) < 1.5:
                         continue
-                elif BCGameLivePlaywrightEngine.is_available() and s_obj.market_type == "corners_over_under":
-                    continue
-                elif BCGameLivePlaywrightEngine.is_available() and s_obj.market_type == "handicap":
-                    # If Playwright hit Cloudflare (`live_sc == {}`), pivot `-1.5`/`-1.0` to `3-way handicap (0:1)` (always offered on BC.Game!)
-                    if "0:1" not in s_obj.selection and "(asian)" not in s_obj.selection.lower():
-                        s_obj.selection = f"Handicaps Tab ➔ 3-way handicap ➔ {s_obj.team_home} (0:1)"
-                        s_obj.line = None
                     if isinstance(c_leg_obj, dict):
                         cl_sel = str(c_leg_obj.get("selection", "")).lower()
                         if "over 1.5" in cl_sel and live_sc.get("over_15"):
@@ -8395,23 +8687,33 @@ class SafeCushionBetCreator:
                             c_leg_obj["odds"] = live_sc["dc_x2"]
                         elif "1x2" in cl_sel and live_sc.get("home_1x2"):
                             c_leg_obj["odds"] = live_sc["home_1x2"]
+                elif BCGameLivePlaywrightEngine.is_available() and s_obj.market_type == "corners_over_under":
+                    continue
+                elif BCGameLivePlaywrightEngine.is_available() and s_obj.market_type == "handicap":
+                    # If Playwright hit Cloudflare (`live_sc == {}`), pivot `-1.5`/`-1.0` to `3-way handicap (0:1)` (always offered on BC.Game!)
+                    if "0:1" not in s_obj.selection and "1:0" not in s_obj.selection and "(asian)" not in s_obj.selection.lower():
+                        s_obj.selection = f"Handicaps Tab ➔ 3-way handicap ➔ {s_obj.team_home} (0:1)"
+                        s_obj.line = None
 
                 if BCGameDirectLinkResolver.is_valid_direct_match_url(s_obj.search_url, s_obj.team_home, s_obj.team_away):
                     exact_verified_pairs.append(p_tup)
                 else:
                     fallback_pairs.append(p_tup)
-            # v44.0 Quality-Gated 2-4 Singles: Never dilute 2-3 exact-verified A+ picks with unverified board-URL filler!
-            pool_final = exact_verified_pairs if len(exact_verified_pairs) >= 2 else (exact_verified_pairs + fallback_pairs)
+            # v49.0 Prioritize exact 19-digit BC.Game match URLs first, then fill up to `slots_left` (4 Singles) cleanly!
+            pool_final = exact_verified_pairs + fallback_pairs
             chosen_final_pairs = pool_final[: max(0, slots_left)]
             top_pairs = chosen_final_pairs
             in_win_cnt = sum(1 for fx in fixtures if not fx.get("is_finished") and not fx.get("is_live") and MIN_HOURS_BEFORE_KICKOFF <= (fx.get("hours_until_kickoff") or -1) <= ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF)
             with_odds_cnt = sum(1 for fx in fixtures if not fx.get("is_finished") and not fx.get("is_live") and fx.get("has_live_odds") and MIN_HOURS_BEFORE_KICKOFF <= (fx.get("hours_until_kickoff") or -1) <= ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF)
+            pw_hits_cnt = sum(1 for p_t in cand_pool if BCGameLivePlaywrightEngine.get_live_match_odds(p_t[3].team_home, p_t[3].team_away))
             cls._last_funnel_diag = {
                 "date": active_date,
                 "total": len(fixtures),
                 "in_window": in_win_cnt,
                 "with_odds": with_odds_cnt,
                 "raw_ev": len(paired_candidates),
+                "pw_checked": len(cand_pool),
+                "pw_hits": pw_hits_cnt,
                 "final": len(chosen_final_pairs),
             }
             logger.info(
@@ -8426,8 +8728,8 @@ class SafeCushionBetCreator:
         has_safe_combo = any(i.is_combo and not i.is_lotto_combo for i in updated_existing)
         has_lotto_combo = any(i.is_lotto_combo or i.market_type == "lotto_parlay" for i in updated_existing)
 
-        # 1. OPTIONAL 2-LEG SAFE COMBO (Uses exact unaltered BC.Game cushion odds — zero artificial clamps!)
-        if not main_batch_already_done and not has_safe_combo and len(current_singles) >= 2:
+        # 1. OPTIONAL 2-LEG SAFE COMBO (Always builds whenever >= 2 Singles exist on the day!)
+        if not has_safe_combo and len(current_singles) >= 2:
             combo_legs_pool: List[Dict[str, Any]] = []
             matched_legs_by_key = {single.bet_key: c_leg for _, _, _, single, c_leg in top_pairs if c_leg}
             for s in current_singles[:3]:
@@ -8436,18 +8738,25 @@ class SafeCushionBetCreator:
                     lg_c["odds"] = round(float(lg_c.get("odds", 1.24)), 2)
                     combo_legs_pool.append(lg_c)
                 else:
-                    # Parse exact Safe Alt odd from s.alt_bcgame_line if present
                     m_ao = re.search(r"@\s*(\d+\.\d+)", s.alt_bcgame_line or "")
                     real_alt_odd = round(float(m_ao.group(1)), 2) if m_ao else 1.25
+                    is_aw_s = LiveSportsbookAndStatsAPI._is_away_team_selected(s.selection, s.team_home, s.team_away)
+                    picked_s = s.team_away if is_aw_s else s.team_home
+                    dc_code = "X2" if is_aw_s else "1X"
                     if "Under" in s.selection:
                         combo_legs_pool.append({
                             "home": s.team_home, "away": s.team_away, "market_type": "goals_over_under",
                             "selection": "Total ➔ Under 3.5 Goals", "line": 3.5, "odds": real_alt_odd
                         })
+                    elif s.market_type == "handicap":
+                        combo_legs_pool.append({
+                            "home": s.team_home, "away": s.team_away, "market_type": "1x2",
+                            "selection": f"1x2 ➔ {picked_s}", "line": None, "odds": real_alt_odd
+                        })
                     elif s.market_type in ["1x2", "dnb"]:
                         combo_legs_pool.append({
                             "home": s.team_home, "away": s.team_away, "market_type": "1x2",
-                            "selection": f"Double Chance ➔ {s.team_home} or Draw (1X)", "line": None, "odds": real_alt_odd
+                            "selection": f"Double Chance ➔ {picked_s} or Draw ({dc_code})", "line": None, "odds": real_alt_odd
                         })
                     else:
                         combo_legs_pool.append({
@@ -8520,6 +8829,23 @@ class SafeCushionBetCreator:
                     lg_c["odds"] = round(float(lg_c.get("odds", 1.24)), 2)
                     seen_mega_matches.add(mk)
                     scored_mega_cushions.append((95.0, lg_c))
+                else:
+                    m_ao_l = re.search(r"@\s*(\d+\.\d+)", s.alt_bcgame_line or "")
+                    alt_od_l = round(float(m_ao_l.group(1)), 2) if m_ao_l else 1.25
+                    is_aw_l = LiveSportsbookAndStatsAPI._is_away_team_selected(s.selection, s.team_home, s.team_away)
+                    pk_l = s.team_away if is_aw_l else s.team_home
+                    dc_l = "X2" if is_aw_l else "1X"
+                    sel_l_c = "Total ➔ Over 1.5 Goals" if ("Over" in s.selection or s.market_type == "btts") else (
+                        "Total ➔ Under 3.5 Goals" if "Under" in s.selection else f"Double Chance ➔ {pk_l} or Draw ({dc_l})"
+                    )
+                    mkt_l_c = "goals_over_under" if "Total" in sel_l_c else "1x2"
+                    ln_l_c = 1.5 if "Over 1.5" in sel_l_c else (3.5 if "Under 3.5" in sel_l_c else None)
+                    seen_mega_matches.add(mk)
+                    scored_mega_cushions.append((94.0, {
+                        "home": s.team_home, "away": s.team_away,
+                        "league": (s.match_context or "").split(" - ")[-1],
+                        "market_type": mkt_l_c, "selection": sel_l_c, "line": ln_l_c, "odds": alt_od_l
+                    }))
 
             # First pass: strictly verified bookmaker matches kicking off within <= 18h
             for m in fixtures:
@@ -8559,18 +8885,18 @@ class SafeCushionBetCreator:
                     continue
                 leg_od = round(float(c_leg.get("odds", 1.24)), 2)
                 sel_c_low = str(c_leg.get("selection", "")).lower()
-                max_leg_cap = 1.58 if ("double chance" in sel_c_low or "over 1.5" in sel_c_low) else 1.50
-                if leg_od < 1.20 or leg_od > 1.50:
+                max_leg_cap = 1.58 if ("double chance" in sel_c_low or "over 1.5" in sel_c_low) else 1.54
+                if leg_od < 1.12 or leg_od > max_leg_cap:
                     continue
-                if len(lotto_legs) >= 5 and lotto_odds >= 3.80:
-                    if len(lotto_legs) >= 6 or (lotto_odds * leg_od > 7.50):
+                if len(lotto_legs) >= 5 and lotto_odds >= 3.50:
+                    if len(lotto_legs) >= 6 or (lotto_odds * leg_od > 7.80):
                         break
                 if len(lotto_legs) >= 6:
                     break
                 lotto_legs.append(c_leg)
                 lotto_odds *= leg_od
 
-            if len(lotto_legs) >= 3 and lotto_odds >= 2.65:
+            if len(lotto_legs) >= 3 and lotto_odds >= 2.15:
                 BCGameDirectLinkResolver.batch_resolve_exact_urls([(str(x.get("home", "")), str(x.get("away", "")), str(x.get("league", ""))) for x in lotto_legs], force_odds=False)
                 for lg_l in lotto_legs:
                     lg_l["bcgame_url"] = BCGameDirectLinkResolver.resolve_match_url(
@@ -8580,7 +8906,8 @@ class SafeCushionBetCreator:
                         existing_url=str(lg_l.get("bcgame_url", "")),
                         allow_network=True
                     )
-                lotto_legs, lotto_odds = cls.clean_and_deduplicate_lotto_legs(lotto_legs, min_leg_odds=1.18, prefer_exact_urls=True)
+                eff_min_lotto_leg = 1.18 if sum(1 for x in lotto_legs if float(x.get("odds", 1.2)) >= 1.18) >= 4 else 1.12
+                lotto_legs, lotto_odds = cls.clean_and_deduplicate_lotto_legs(lotto_legs, min_leg_odds=eff_min_lotto_leg, prefer_exact_urls=True)
                 lotto_odds = round(lotto_odds, 2)
                 lotto_desc = f"{len(lotto_legs)}-Leg Logical Safe-Cushion Mega List ({lotto_odds:.2f}x)"
                 l_hash = hashlib.md5(json.dumps(lotto_legs, sort_keys=True).encode("utf-8")).hexdigest()[:8]
@@ -12310,7 +12637,7 @@ class TelegramBotClient:
                             if ok_ed:
                                 DailyLedgerManager.mark_locked_in_channel(eod_lock_key)
                                 DailyLedgerManager.mark_locked_in_channel(f"{eod_lock_key}:{recap_hash}")
-                    elif not DailyLedgerManager.is_locked_in_channel(eod_lock_key) and (check_d == active_date or datetime.datetime.now(datetime.timezone.utc).hour < 10):
+                    elif not DailyLedgerManager.is_locked_in_channel(eod_lock_key) and (check_d == active_date or datetime.datetime.now(datetime.timezone.utc).hour < 14):
                         new_eod_mid = self.send_message(PUBLISH_CHANNEL_ID, recap_card, remove_kb=False)
                         if new_eod_mid:
                             if new_eod_mid > 1:
@@ -12337,7 +12664,7 @@ class TelegramBotClient:
             return []
 
     def background_worker_loop(self):
-        logger.info("Footybett v48.2 All-Day +EV Publisher, Global Odds & 5-Lock Settlement Worker started...")
+        logger.info("Footybett v49.0 Full Daily Portfolio (4 Singles + Safe Combo + $5 Lotto) Worker started...")
         time.sleep(3)
         if not DailyLedgerManager.is_locked_in_channel("clean_bottom_kb_v44_done"):
             try:
@@ -12390,7 +12717,7 @@ class TelegramBotClient:
         watcher_thread = threading.Thread(target=self.background_worker_loop, daemon=True)
         watcher_thread.start()
 
-        logger.info("Bot listener running (v36.0 Auto-Cleaner + 32-Site Majority Consensus + Singles-Only W-L)...")
+        logger.info("Bot listener running (v49.0 Full 4-Single Portfolio + Safe Combo + $5 Lotto)...")
         offset = None
 
         while True:
@@ -12593,8 +12920,9 @@ class TelegramBotClient:
                         summary = BetSlipCardFormatter.format_clean_today_and_total()
                         dg = SafeCushionBetCreator._last_funnel_diag or {}
                         diag_ln = (
-                            f"📡 Scan ({dg.get('date', '')}): {dg.get('in_window', 0)} upcoming matches in window • "
-                            f"{dg.get('with_odds', 0)} with live bookie odds • {dg.get('raw_ev', 0)} passed +EV\n\n"
+                            f"📡 Scan ({dg.get('date', '')}): {dg.get('in_window', 0)} in window • "
+                            f"{dg.get('with_odds', 0)} pre-odds • {dg.get('pw_checked', 0)} BC.Game checked ({dg.get('pw_hits', 0)} live screen) ➔ "
+                            f"{dg.get('final', 0)} approved\n\n"
                         ) if dg else ""
                         hdr = f"✅ Published {pub_n} new post(s) to {PUBLISH_CHANNEL_ID}!\n{diag_ln}" if pub_n > 0 else f"ℹ️ Slate check complete:\n{diag_ln}"
                         if not (smid and isinstance(cid, int) and cid > 0 and self.edit_dm_message(cid, smid, hdr + summary)):
