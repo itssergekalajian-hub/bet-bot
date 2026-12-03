@@ -3057,19 +3057,45 @@ class LiveSportsbookAndStatsAPI:
             "STATUS_FULL_TIME", "STATUS_FINAL", "STATUS_FINAL_AET", "STATUS_FINAL_PEN",
             "STATUS_AFTER_PENALTIES", "STATUS_FULL_TIME_AET", "STATUS_END_OF_REGULATION"
         }
+        elapsed_min_since_ko = ((now_utc - kickoff_dt).total_seconds() / 60.0) if kickoff_dt else 999.0
+        HARD_VOID_TOKENS = ("POSTPON", "CANCEL", "ABANDON", "VOID", "AWARDED", "WALKOVER")
+        st_desc = str(st_type.get("description") or "").upper()
+        is_susp_flag = ("SUSP" in st_name or "SUSP" in st_desc or sd_up == "SUSP")
+        is_hard_void = any(
+            tok in st_name or tok in sd_up or tok in st_desc for tok in HARD_VOID_TOKENS
+        ) or sd_up in {"PST", "PPD", "CANC", "ABD"}
+        # Mid-match temporary suspension (< 135m, e.g. flare/rain pause) stays LIVE; >= 135m or pre-KO suspension becomes abandoned/postponed
+        is_postponed_or_cancelled = bool(is_hard_void or (is_susp_flag and not (0.0 <= elapsed_min_since_ko < 135.0)))
+        if "ABANDON" in st_name or "ABANDON" in st_desc or sd_up == "ABD":
+            postpone_label = "ABANDONED"
+        elif is_susp_flag and is_postponed_or_cancelled:
+            postpone_label = "SUSPENDED"
+        elif "CANCEL" in st_name or "CANCEL" in st_desc or sd_up == "CANC":
+            postpone_label = "CANCELED"
+        elif is_postponed_or_cancelled:
+            postpone_label = "POSTPONED"
+        else:
+            postpone_label = ""
+
         NON_FINAL_TOKENS = ("SUSP", "DELAY", "POSTPON", "ABANDON", "CANCEL", "HALF", "1ST", "2ND", "INTERRUPT", "TBD")
         has_non_final_tok = any(tok in st_name or tok in sd_up for tok in NON_FINAL_TOKENS) or bool(re.search(r"\d+['’]", sd_up))
         explicit_ft = (
             completed is True
             and not has_non_final_tok
+            and not is_postponed_or_cancelled
             and (st_name in FINAL_STATUS_NAMES or sd_up in {"FT", "AET", "PEN", "FINAL", "FULL TIME"})
         )
-        elapsed_min_since_ko = ((now_utc - kickoff_dt).total_seconds() / 60.0) if kickoff_dt else 999.0
         truly_finished = bool(explicit_ft and elapsed_min_since_ko >= 103.0)
-        is_currently_live = bool((not truly_finished) and (state == "in" or (0.0 <= elapsed_min_since_ko < 135.0 and "POSTPON" not in st_name and "CANCEL" not in st_name)))
+        is_currently_live = bool(
+            (not truly_finished)
+            and (not is_postponed_or_cancelled)
+            and (state == "in" or (0.0 <= elapsed_min_since_ko < 135.0))
+        )
 
         if truly_finished:
             status_code = "FT"
+        elif is_postponed_or_cancelled:
+            status_code = postpone_label
         elif is_currently_live:
             status_code = f"LIVE {short_detail}" if short_detail and short_detail != "NS" else f"LIVE {max(1, int(elapsed_min_since_ko))}m"
         else:
@@ -3109,6 +3135,7 @@ class LiveSportsbookAndStatsAPI:
             "state": state,
             "is_finished": truly_finished,
             "is_live": is_currently_live,
+            "is_postponed": is_postponed_or_cancelled,
             "status_label": status_code,
             "clock": short_detail,
             "home_form": h_form,
@@ -3132,6 +3159,24 @@ class LiveSportsbookAndStatsAPI:
         results: List[Dict[str, Any]] = []
         seen_match_keys: Set[str] = set()
         now_utc = datetime.datetime.now(datetime.timezone.utc)
+
+        # First hit ESPN's global all-soccer scoreboard (`limit=300`) so every Cup / Scottish / European game is captured in 1 fast call!
+        try:
+            glob_sb_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={espn_date}&limit=300&region=us&lang=en"
+            raw_glob = _http_request_bytes(glob_sb_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
+            glob_data = json.loads(raw_glob.decode("utf-8"))
+            for ev_g in glob_data.get("events", []):
+                lg_g = ((ev_g.get("league") or {}).get("name") or "Football") if isinstance(ev_g.get("league"), dict) else "Football"
+                sl_g = ((ev_g.get("league") or {}).get("slug") or "all") if isinstance(ev_g.get("league"), dict) else "all"
+                parsed_g = cls._parse_espn_event(ev_g, str(lg_g), str(sl_g), 10, now_utc)
+                if parsed_g:
+                    mk_g = f"{normalize_team_str(parsed_g['home'])}_vs_{normalize_team_str(parsed_g['away'])}"
+                    if mk_g not in seen_match_keys:
+                        seen_match_keys.add(mk_g)
+                        parsed_g["board_query_date"] = date_str
+                        results.append(parsed_g)
+        except Exception:
+            pass
 
         for rank_idx, (slug, league_title) in enumerate(BCGAME_VERIFIED_MENS_LEAGUES):
             url = f"{cls.ESPN_LEAGUE_SCOREBOARD_TEMPLATE.format(slug=slug)}?dates={espn_date}&limit=100&region=us&lang=en"
@@ -3390,11 +3435,56 @@ class LiveSportsbookAndStatsAPI:
         return pub_floor
 
     @classmethod
+    def compute_24h_midnight_void_deadline_epoch(cls, date_str: str, kickoff_epoch: float = 0.0, kickoff_str: str = "") -> float:
+        """
+        v50.0 24-HOUR + MIDNIGHT LOCAL PUSH-REFUND RULE:
+        If a match is postponed, canceled, abandoned, or unplayed due to weather/pitch/incident:
+          1. At least 24 full hours must pass after scheduled kickoff (`ko_ep + 86400s`), AND
+          2. Local Midnight (`00:00 Local` = `UTC+2`) after that 24-hour mark must be reached!
+        Example: Kickoff Tue Dec 1 at 21:45 Local -> +24h = Wed Dec 2 at 21:45 Local -> Midnight = Thu Dec 3 at 00:00 Local (`2026-12-02 22:00 UTC`).
+        """
+        ko_ep = float(kickoff_epoch or 0.0)
+        if ko_ep <= 0 and date_str:
+            ko_ep = cls._parse_utc_epoch_from_kickoff_text(date_str, kickoff_str)
+        if ko_ep <= 0 and date_str:
+            try:
+                # Default evening kickoff 20:00 UTC (22:00 Local) on `date_str` if kickoff_str was omitted
+                dt_def = datetime.datetime.strptime(f"{date_str} 20:00", "%Y-%m-%d %H:%M").replace(tzinfo=datetime.timezone.utc)
+                ko_ep = float(dt_def.timestamp())
+            except Exception:
+                return 0.0
+        if ko_ep <= 0:
+            return 0.0
+
+        after_24h_ep = ko_ep + 86400.0
+        # Convert `after_24h_ep` to Local Time (UTC+2) and advance to the upcoming Midnight Local (`00:00 Local`)
+        local_tz = datetime.timezone(datetime.timedelta(hours=2))
+        dt_loc_24 = datetime.datetime.fromtimestamp(after_24h_ep, tz=local_tz)
+        if dt_loc_24.hour == 0 and dt_loc_24.minute == 0 and dt_loc_24.second == 0:
+            midnight_loc = dt_loc_24
+        else:
+            next_day_loc = (dt_loc_24 + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+            midnight_loc = next_day_loc
+        return float(midnight_loc.timestamp())
+
+    @classmethod
+    def is_past_24h_midnight_void_deadline(cls, date_str: str, kickoff_epoch: float = 0.0, kickoff_str: str = "", now_epoch: Optional[float] = None) -> bool:
+        if now_epoch is None:
+            active_d = DailyLedgerManager.get_active_date_str()
+            if active_d and str(date_str or "") >= active_d:
+                return False
+        now_t = float(now_epoch if now_epoch is not None else time.time())
+        deadline = cls.compute_24h_midnight_void_deadline_epoch(date_str, kickoff_epoch=kickoff_epoch, kickoff_str=kickoff_str)
+        return bool(deadline > 0 and now_t >= deadline)
+
+    @classmethod
     def is_item_physically_allowed_to_settle(cls, item: LedgerBetItem, now_epoch: Optional[float] = None) -> bool:
-        """Returns True ONLY if wall-clock `now_epoch` is past `kickoff + 103m` AND `published_at + 103m` (or `manual_settled`)."""
+        """Returns True ONLY if wall-clock `now_epoch` is past `kickoff + 103m` AND `published_at + 103m` (or `manual_settled` / 24h void PUSH)."""
         if getattr(item, "manual_settled", False):
             return True
         now_t = float(now_epoch if now_epoch is not None else time.time())
+        if "PUSH" in str(item.settlement or "") and any(w in str(getattr(item, "settled_note", "")).upper() for w in ("CANCELED", "POSTPONED", "VOID", "24H", "UNPLAYED", "ABANDONED")):
+            return cls.is_past_24h_midnight_void_deadline(item.date_str, getattr(item, "kickoff_epoch", 0.0), getattr(item, "kickoff_str", ""), now_epoch=now_t)
         is_loss_chk = "LOST" in str(item.settlement or "")
         earliest_ep = cls.infer_earliest_settle_epoch(item, for_loss=is_loss_chk)
         if earliest_ep > 0 and now_t < earliest_ep:
@@ -3476,30 +3566,42 @@ class LiveSportsbookAndStatsAPI:
 
         active_date = DailyLedgerManager.get_active_date_str()
         yesterday_date = shift_date_str(active_date, -1)
-        # v41.3 FROZEN HISTORY: Only query ESPN for yesterday, today, and tomorrow (never re-grade old settled weeks!)
-        dates_to_check = {yesterday_date, active_date, shift_date_str(active_date, 1)}
+        two_days_ago_date = shift_date_str(active_date, -2)
+        three_days_ago_date = shift_date_str(active_date, -3)
+        # v50.0 3-DAY LIVE CATCH-UP + 24H MIDNIGHT POSTPONEMENT WINDOW (older settled weeks remain 100% frozen!)
+        dates_to_check = {two_days_ago_date, yesterday_date, active_date, shift_date_str(active_date, 1)}
         for item in all_items.values():
-            if item.settlement == "PENDING" and item.date_str >= yesterday_date:
+            if item.settlement == "PENDING" and item.date_str >= three_days_ago_date:
                 dates_to_check.add(item.date_str)
                 dates_to_check.add(shift_date_str(item.date_str, 1))
 
         all_candidates: List[Dict[str, Any]] = []
         seen_cand_ids: Set[str] = set()
+        tsdb_fallback_by_date: Dict[str, List[Dict[str, Any]]] = {}
         for d_str in sorted(dates_to_check):
             for fx_c in cls.fetch_mens_fixtures_with_odds(d_str):
                 cid_u = f"{fx_c.get('event_id') or ''}:{fx_c.get('fixture_date') or d_str}:{normalize_team_str(fx_c.get('home', ''))}_{normalize_team_str(fx_c.get('away', ''))}"
                 if cid_u not in seen_cand_ids:
                     seen_cand_ids.add(cid_u)
                     all_candidates.append(fx_c)
+            if d_str < active_date:
+                tsdb_fallback_by_date[d_str] = PersonalStrategyBacktestAuditor._fetch_thesportsdb_day_scores(d_str)
 
         reopen_shields = load_json_dict(os.path.join(BASE_DIR, "manual_reopen_shields.json"))
         now_epoch = time.time()
+        real_today_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        if active_date < real_today_utc:
+            void_now_epoch = datetime.datetime.strptime(active_date, "%Y-%m-%d").replace(
+                hour=21, minute=59, second=0, tzinfo=datetime.timezone.utc
+            ).timestamp()
+        else:
+            void_now_epoch = now_epoch
         newly_settled = []
 
         for full_key, item in all_items.items():
             prev_settlement = item.settlement
-            # v41.3 NEVER re-grade or mutate historical items older than yesterday!
-            if item.date_str < yesterday_date and item.settlement in ["WON ✅", "LOST ❌", "PUSH ➖"]:
+            # v50.0 NEVER re-grade or mutate historical settled items older than 3 days!
+            if item.date_str < three_days_ago_date and item.settlement in ["WON ✅", "LOST ❌", "PUSH ➖"]:
                 continue
             shield_until = float(reopen_shields.get(full_key, 0.0) or 0.0)
             if shield_until > now_epoch:
@@ -3519,13 +3621,23 @@ class LiveSportsbookAndStatsAPI:
                         lh, la, item.date_str, all_candidates, expected_event_id=str(leg.get("event_id", "") or "")
                     )
 
+                    is_leg_postponed = False
                     if matched_leg:
                         gh = matched_leg["ga"] if swapped else matched_leg["gh"]
                         ga = matched_leg["gh"] if swapped else matched_leg["ga"]
                         is_fin = matched_leg["is_finished"]
+                        is_leg_postponed = bool(matched_leg.get("is_postponed"))
                         status_lbl = matched_leg["status_label"]
                     else:
                         parsed_leg = cls._parse_stored_score(leg.get("score_str", "")) if item.date_str < active_date else None
+                        if not parsed_leg and item.date_str < active_date:
+                            for t_ev in tsdb_fallback_by_date.get(item.date_str, []):
+                                if teams_match(lh, t_ev["home"]) and teams_match(la, t_ev["away"]):
+                                    parsed_leg = (t_ev["gh"], t_ev["ga"], True)
+                                    break
+                                elif teams_match(lh, t_ev["away"]) and teams_match(la, t_ev["home"]):
+                                    parsed_leg = (t_ev["ga"], t_ev["gh"], True)
+                                    break
                         if not parsed_leg and item.date_str < active_date and item.score_str and "|" in item.score_str:
                             for seg in item.score_str.split("|"):
                                 if teams_match(lh, seg) or teams_match(la, seg):
@@ -3534,7 +3646,6 @@ class LiveSportsbookAndStatsAPI:
                                         parsed_leg = (int(m_seg.group(1)), int(m_seg.group(2)), True)
                                         break
                         if not parsed_leg:
-                            # ONLY check single bets from the EXACT SAME `item.date_str`!
                             for other_it in all_items.values():
                                 if (
                                     other_it.date_str == item.date_str
@@ -3546,10 +3657,44 @@ class LiveSportsbookAndStatsAPI:
                                     if parsed_leg:
                                         break
                         if not parsed_leg:
+                            leg_ko_ep = float(leg.get("kickoff_epoch", 0.0) or 0.0)
+                            leg_ko_txt = str(leg.get("kickoff") or leg.get("short_kickoff") or leg.get("kickoff_str") or "")
+                            if cls.is_past_24h_midnight_void_deadline(item.date_str, leg_ko_ep, leg_ko_txt, now_epoch=void_now_epoch):
+                                leg["settlement"] = "PUSH ➖"
+                                leg["score_str"] = "Canceled/Postponed (24h+ Void)"
+                                leg_statuses.append("PUSH ➖")
+                                leg_scores.append(f"➖ {lh} Void")
+                                continue
                             leg_statuses.append("PENDING")
                             continue
                         gh, ga, is_fin = parsed_leg
                         status_lbl = "FT" if is_fin else "LIVE"
+
+                    if (not is_fin) and (
+                        is_leg_postponed
+                        or cls.is_past_24h_midnight_void_deadline(
+                            item.date_str,
+                            float(leg.get("kickoff_epoch", 0.0) or 0.0),
+                            str(leg.get("kickoff") or leg.get("short_kickoff") or ""),
+                            now_epoch=void_now_epoch,
+                        )
+                    ):
+                        if cls.is_past_24h_midnight_void_deadline(
+                            item.date_str,
+                            float(leg.get("kickoff_epoch", 0.0) or 0.0),
+                            str(leg.get("kickoff") or leg.get("short_kickoff") or ""),
+                            now_epoch=void_now_epoch,
+                        ):
+                            leg["settlement"] = "PUSH ➖"
+                            leg["score_str"] = f"{status_lbl if is_leg_postponed else 'POSTPONED'} (24h+ Void)"
+                            leg_statuses.append("PUSH ➖")
+                            leg_scores.append(f"➖ {lh} Void")
+                            continue
+                        else:
+                            leg["settlement"] = "PENDING"
+                            leg["score_str"] = f"{status_lbl} (Awaiting 24h Midnight Rule)"
+                            leg_statuses.append("PENDING")
+                            continue
 
                     leg_res = cls.grade_single_condition(
                         leg.get("market_type", "goals_over_under"),
@@ -3566,7 +3711,7 @@ class LiveSportsbookAndStatsAPI:
                     leg["score_str"] = "Upcoming" if is_unstarted else f"{gh}-{ga} ({status_lbl})"
                     leg_statuses.append(leg_res)
                     if not is_unstarted:
-                        icon_lg = "✅" if "WON" in leg_res else ("❌" if "LOST" in leg_res else "•")
+                        icon_lg = "✅" if "WON" in leg_res else ("❌" if "LOST" in leg_res else "➖")
                         leg_scores.append(f"{icon_lg} {lh} {gh}-{ga}")
 
                 if leg_scores:
@@ -3580,8 +3725,19 @@ class LiveSportsbookAndStatsAPI:
                             for lg in item.combo_legs if "LOST" in lg.get("settlement", "")
                         ]
                         item.failure_mode = "COMBO_LEG_MISSED"
-                        item.loss_autopsy = f"🔍 Why It Lost: Missed leg: {', '.join(failed_legs)} ➔ Fix: Tightened away Double Chance filter."
+                        item.loss_autopsy = f"🔍 Why It Lost: Missed leg: {', '.join(failed_legs)}"
+                elif leg_statuses and len(leg_statuses) == len(item.combo_legs) and all("PUSH" in st for st in leg_statuses):
+                    item.settlement = "PUSH ➖"
+                    item.match_status = "POSTPONED"
+                    item.settled_odds = 1.00
+                    item.settled_note = "All combo legs postponed/canceled (24h+ Midnight Rule — Stake Refunded)"
                 elif leg_statuses and len(leg_statuses) == len(item.combo_legs) and all("WON" in st or "PUSH" in st for st in leg_statuses):
+                    eff_combo_odds = 1.0
+                    for lg_ok in item.combo_legs:
+                        if "WON" in str(lg_ok.get("settlement", "")):
+                            eff_combo_odds *= float(lg_ok.get("odds") or 1.25)
+                    item.odds = round(max(1.01, eff_combo_odds), 2)
+                    item.settled_odds = item.odds
                     item.settlement = "WON ✅"
                     item.match_status = "FT"
                 else:
@@ -3589,7 +3745,7 @@ class LiveSportsbookAndStatsAPI:
                     item.match_status = "LIVE" if any("LIVE" in str(lg.get("score_str", "")) for lg in item.combo_legs) else "PENDING"
                     item.loss_autopsy = ""
                     item.failure_mode = ""
-                if item.settlement != "PENDING" and not cls.is_item_physically_allowed_to_settle(item, now_epoch=now_epoch):
+                if item.settlement != "PENDING" and not cls.is_item_physically_allowed_to_settle(item, now_epoch=void_now_epoch):
                     logger.warning("v41.2 Clock Lock blocked premature combo/lotto settlement on %s", full_key)
                     item.settlement = "PENDING"
                     item.match_status = "PENDING"
@@ -3604,26 +3760,69 @@ class LiveSportsbookAndStatsAPI:
                     expected_event_id=getattr(item, "event_id", "") or ""
                 )
 
+                is_postponed_single = False
                 if matched:
                     gh = matched["ga"] if swapped else matched["gh"]
                     ga = matched["gh"] if swapped else matched["ga"]
                     is_finished = matched["is_finished"]
                     is_live = matched["is_live"]
+                    is_postponed_single = bool(matched.get("is_postponed"))
                     status_label = matched["status_label"]
                     event_id = matched.get("event_id", "")
                     if event_id and not getattr(item, "event_id", ""):
                         item.event_id = str(event_id)
                 else:
-                    # NEVER trust a stale `(FT)` score on today's slate if no same-day fixture exists!
-                    if item.date_str >= active_date:
-                        continue
-                    parsed_sc = cls._parse_stored_score(item.score_str)
+                    parsed_sc = None
+                    if item.date_str < active_date:
+                        for t_ev in tsdb_fallback_by_date.get(item.date_str, []):
+                            if teams_match(item.team_home, t_ev["home"]) and teams_match(item.team_away, t_ev["away"]):
+                                parsed_sc = (t_ev["gh"], t_ev["ga"], True)
+                                break
+                            elif teams_match(item.team_home, t_ev["away"]) and teams_match(item.team_away, t_ev["home"]):
+                                parsed_sc = (t_ev["ga"], t_ev["gh"], True)
+                                break
+                        if not parsed_sc:
+                            parsed_sc = cls._parse_stored_score(item.score_str)
                     if not parsed_sc:
+                        # v50.0 24h + Midnight Local Push-Refund Rule when match was canceled/removed from board and never played!
+                        if cls.is_past_24h_midnight_void_deadline(
+                            item.date_str, getattr(item, "kickoff_epoch", 0.0), getattr(item, "kickoff_str", ""), now_epoch=void_now_epoch
+                        ):
+                            item.settlement = "PUSH ➖"
+                            item.match_status = "POSTPONED"
+                            item.score_str = "Postponed / Canceled"
+                            item.won_via_safe_alt = False
+                            item.settled_odds = 1.00
+                            item.settled_note = "⚠️ Match Canceled / Postponed (Unplayed 24h+ — Weather / Pitch / Incident ➔ 100% Stake Refunded as Push)"
+                            item.loss_autopsy = ""
+                            item.failure_mode = ""
                         continue
                     gh, ga, is_finished = parsed_sc
                     is_live = not is_finished
                     status_label = "FT" if is_finished else "LIVE"
                     event_id = ""
+
+                # v50.0 24-Hour + Midnight Local Push-Refund Rule for Postponed / Canceled / Abandoned / Unplayed Matches!
+                if not is_finished:
+                    past_24h_mid = cls.is_past_24h_midnight_void_deadline(
+                        item.date_str, getattr(item, "kickoff_epoch", 0.0), getattr(item, "kickoff_str", ""), now_epoch=void_now_epoch
+                    )
+                    if past_24h_mid:
+                        reason_lbl = status_label.title() if is_postponed_single and status_label else "Postponed / Canceled"
+                        item.settlement = "PUSH ➖"
+                        item.match_status = status_label if is_postponed_single else "POSTPONED"
+                        item.score_str = f"{reason_lbl} (24h+ Unplayed)"
+                        item.won_via_safe_alt = False
+                        item.settled_odds = 1.00
+                        item.settled_note = f"⚠️ Match {reason_lbl} (Unplayed 24h+ — Weather / Pitch / Incident ➔ 100% Stake Refunded as Push)"
+                        item.loss_autopsy = ""
+                        item.failure_mode = ""
+                        continue
+                    elif is_postponed_single:
+                        item.settlement = "PENDING"
+                        item.match_status = status_label or "POSTPONED"
+                        item.score_str = f"{status_label or 'POSTPONED'} (Refunds as Push at Midnight after 24h)"
+                        continue
 
                 tot_corners_val = None
                 box_stats = {}
@@ -3655,7 +3854,7 @@ class LiveSportsbookAndStatsAPI:
                     item.team_away,
                     tot_corners=tot_corners_val
                 )
-                if primary_res != "PENDING" and not cls.is_item_physically_allowed_to_settle(item, now_epoch=now_epoch):
+                if primary_res != "PENDING" and not cls.is_item_physically_allowed_to_settle(item, now_epoch=void_now_epoch):
                     logger.warning("v41.2 Clock Lock blocked premature settlement on %s (%s vs %s, ko=%s)", full_key, item.team_home, item.team_away, item.kickoff_str)
                     primary_res = "PENDING"
                     is_finished = False
@@ -7279,7 +7478,7 @@ class SafeCushionBetCreator:
         strict_channel_quality: bool = False,
         portfolio_fill_mode: bool = False
     ) -> Tuple[Optional[LedgerBetItem], Optional[Dict[str, Any]]]:
-        if m["is_finished"] or m["is_live"]:
+        if m["is_finished"] or m["is_live"] or m.get("is_postponed"):
             return None, None
         hours_left = m.get("hours_until_kickoff")
         if hours_left is None or hours_left < MIN_HOURS_BEFORE_KICKOFF or hours_left > max_hours_ahead:
@@ -8035,7 +8234,7 @@ class SafeCushionBetCreator:
         • STRICT Live Bookmaker Verification (`is_verified_on_bookmakers > 0`): Only selects matches
           confirmed on live sportsbook feeds with exact unaltered BC.Game odds and exact BC.Game club names!
         """
-        if m.get("is_finished") or m.get("is_live"):
+        if m.get("is_finished") or m.get("is_live") or m.get("is_postponed"):
             return None
         hours_left = m.get("hours_until_kickoff")
         if hours_left is None or hours_left < MIN_HOURS_BEFORE_KICKOFF or hours_left > ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF:
@@ -9131,6 +9330,12 @@ class BetSlipCardFormatter:
                     "────────────────────\n"
                     f"🚀 {s.selection} @ {s.odds:.2f}x ✅"
                 )
+            if "PUSH" in s.settlement:
+                return (
+                    "➖ OPTIONAL $5 LOTTO — REFUNDED ($5 Returned) — @Footybett\n"
+                    "────────────────────\n"
+                    f"🚀 {s.selection} ➖ ({s.settled_note or 'Matches Postponed 24h+ — Push Refund'})"
+                )
             missed_detail = f"\n🔎 {s.score_str}" if s.score_str and s.score_str != "-" else ""
             return (
                 f"❌ OPTIONAL $5 LOTTO — LOST ❌ — @Footybett\n"
@@ -9148,6 +9353,13 @@ class BetSlipCardFormatter:
                     "────────────────────\n"
                     f"🎟️ {s.score_str}\n"
                     f"🎯 {s.selection} @ {s.odds:.2f} ✅"
+                )
+            if "PUSH" in s.settlement:
+                return (
+                    f"➖ OPTIONAL 2-LEG SAFE COMBO — REFUNDED (${opt_stake:.0f} Returned) — @Footybett\n"
+                    "────────────────────\n"
+                    f"🎟️ {s.score_str}\n"
+                    f"🎯 {s.settled_note or 'Postponed / Canceled (24h+ Push Refund)'} ➖"
                 )
             return (
                 f"❌ OPTIONAL 2-LEG SAFE COMBO — LOST ❌ — @Footybett\n"
@@ -9171,7 +9383,10 @@ class BetSlipCardFormatter:
                 f"📈 Singles Record: {won}W - {lost}L ({wr:.0f}%) | {net_s_all}"
             )
         elif "PUSH" in s.settlement:
-            if getattr(s, "won_via_safe_alt", False) and getattr(s, "settled_note", ""):
+            if getattr(s, "settled_note", "") and any(w in s.settled_note.upper() for w in ("CANCELED", "POSTPONED", "UNPLAYED", "ABANDONED")):
+                push_target = f"🎯 {s.settled_note} ➖"
+                push_hdr = f"➖ MATCH CANCELED / POSTPONED — PUSH REFUND (${r_usd:.0f} Returned)"
+            elif getattr(s, "won_via_safe_alt", False) and getattr(s, "settled_note", ""):
                 push_target = f"🎯 {s.settled_note} ➖"
                 push_hdr = f"➖ SINGLE BET REFUNDED (${r_usd:.0f} Returned)"
             else:
@@ -9244,7 +9459,10 @@ class BetSlipCardFormatter:
             elif "LOST" in s.settlement:
                 lines.append(f"{idx}. ❌ {label}{sc_tag} ➔ {s.selection} @ {s.odds:.2f} (-${r_usd:.2f})")
             else:
-                lines.append(f"{idx}. ➖ {label}{sc_tag} ➔ {s.selection} @ {s.odds:.2f} (Refund $0.00)")
+                if getattr(s, "settled_note", "") and any(w in s.settled_note.upper() for w in ("CANCELED", "POSTPONED", "UNPLAYED", "ABANDONED")):
+                    lines.append(f"{idx}. ➖ {label} (Canceled/Postponed 24h+) ➔ Push / Stake Refunded ($0.00)")
+                else:
+                    lines.append(f"{idx}. ➖ {label}{sc_tag} ➔ {s.selection} @ {s.odds:.2f} (Refund $0.00)")
 
         if day_safe_combos or day_lottos:
             lines.append("────────────────────")
@@ -9254,6 +9472,8 @@ class BetSlipCardFormatter:
                     lines.append(f"• 2-Leg Safe Combo (@ {sc.odds:.2f}) : ✅ WON")
                 elif "LOST" in sc.settlement:
                     lines.append(f"• 2-Leg Safe Combo (@ {sc.odds:.2f}) : ❌ LOST")
+                elif "PUSH" in sc.settlement:
+                    lines.append(f"• 2-Leg Safe Combo (@ {sc.odds:.2f}) : ➖ PUSH (Refunded)")
                 else:
                     lines.append(f"• 2-Leg Safe Combo (@ {sc.odds:.2f}) : ⏳ PENDING")
             for lc in day_lottos:
@@ -9261,6 +9481,8 @@ class BetSlipCardFormatter:
                     lines.append(f"• $5 Mega Lotto ({lc.odds:.2f}x) : 🎉 WON (+${5.0 * (lc.odds - 1.0):.2f})")
                 elif "LOST" in lc.settlement:
                     lines.append(f"• $5 Mega Lotto ({lc.odds:.2f}x) : ❌ LOST (-$5.00)")
+                elif "PUSH" in lc.settlement:
+                    lines.append(f"• $5 Mega Lotto ({lc.odds:.2f}x) : ➖ PUSH (Refunded)")
                 else:
                     lines.append(f"• $5 Mega Lotto ({lc.odds:.2f}x) : ⏳ PENDING")
 
@@ -9617,6 +9839,216 @@ class ChannelHistoryCleaner:
     • Posts/updates a Pinned Channel Guide explaining how Singles, Optional Combos, and Lotto work.
     """
 
+    @classmethod
+    def reconcile_recent_channel_posts_into_ledger(cls, days_back: int = 3) -> int:
+        """
+        v50.0 Live Channel -> Ledger Auto-Recovery (Zero Lost Bets / Combos / Lottos):
+        Scans the most recent pages of `https://t.me/s/Footybett` for the last `days_back` days.
+        1. Binds `channel_message_id` & `published_to_channel = True` on any matching ledger item whose ID was missing.
+        2. Reconstructs any missing `🟢 SINGLE BET`, `🎟️ OPTIONAL 2-LEG SAFE COMBO`, or `🚀 OPTIONAL $5 MEGA SAFE-LIST LOTTO`
+           that was posted on `@Footybett` (e.g. before a git pull/restart) so it is graded and gets its Result Reply + EOD Recap!
+        3. Marks `published_result_to_channel = True` on items that ALREADY have a closed result card on `@Footybett` so zero duplicates fire!
+        """
+        now_t = time.time()
+        last_ts = getattr(cls, "_last_recent_reconcile_ts", 0.0)
+        if (now_t - last_ts) < 300.0:
+            return 0
+        cls._last_recent_reconcile_ts = now_t
+
+        posts = cls.fetch_all_channel_posts(PUBLISH_CHANNEL_ID, max_pages=3)
+        if not posts:
+            return 0
+
+        active_d = DailyLedgerManager.get_active_date_str()
+        cutoff_d = shift_date_str(active_d, -max(1, days_back))
+        all_items = DailyLedgerManager.load_all_history_items()
+        changed = 0
+
+        # Pass A: Reconstruct or bind Open Singles, Safe Combos & Lottos from recent channel posts
+        for p in sorted(posts, key=lambda x: int(x.get("msg_id") or 0)):
+            p_date = str(p.get("date_str") or "").strip()
+            p_mid = int(p.get("msg_id") or 0)
+            txt = str(p.get("text") or "").strip()
+            if not txt or p_mid <= 1 or (p_date and p_date < cutoff_d):
+                continue
+            up = txt.upper()
+            first_ln = up.splitlines()[0] if up.splitlines() else up
+
+            # 1) Open Single Bet
+            s_rec = PersonalStrategyBacktestAuditor._parse_single_open_channel_post(p)
+            if s_rec and s_rec.get("date_str", "") >= cutoff_d:
+                d_s = s_rec["date_str"]
+                h_s, a_s = s_rec["home"], s_rec["away"]
+                matched_it = None
+                for it_ex in all_items.values():
+                    if not it_ex.is_combo and not it_ex.is_lotto_combo and cls._dates_close(it_ex.date_str, d_s, 1):
+                        if teams_match(h_s, it_ex.team_home) and teams_match(a_s, it_ex.team_away):
+                            matched_it = it_ex
+                            break
+                if matched_it is not None:
+                    if int(getattr(matched_it, "channel_message_id", 0) or 0) <= 1 or not matched_it.published_to_channel:
+                        matched_it.channel_message_id = p_mid
+                        matched_it.published_to_channel = True
+                        DailyLedgerManager.mark_locked_in_channel(f"pick:{matched_it.date_str}:{matched_it.bet_key}")
+                        changed += 1
+                else:
+                    m_type, m_ln = PersonalStrategyBacktestAuditor._infer_market_and_line(s_rec["main_selection"])
+                    b_key = f"{normalize_team_str(h_s)}_vs_{normalize_team_str(a_s)}_{m_type}"
+                    fk_new = f"{d_s}:{b_key}"
+                    alt_str = (
+                        f"{s_rec['printed_alt_selection']} (@ {s_rec['printed_alt_odds']:.2f})"
+                        if s_rec.get("printed_alt_selection") and s_rec.get("printed_alt_odds", 0) > 1.01
+                        else ""
+                    )
+                    ko_ep = LiveSportsbookAndStatsAPI._parse_utc_epoch_from_kickoff_text(d_s, s_rec.get("kickoff_str", ""))
+                    pub_ep = 0.0
+                    if p.get("dt_iso"):
+                        dt_p = parse_kickoff_utc(str(p["dt_iso"]))
+                        if dt_p:
+                            pub_ep = float(dt_p.timestamp())
+                    rec_item = LedgerBetItem(
+                        bet_key=b_key,
+                        date_str=d_s,
+                        team_home=h_s,
+                        team_away=a_s,
+                        market_type=m_type,
+                        selection=s_rec["main_selection"],
+                        line=m_ln,
+                        odds=s_rec["main_odds"],
+                        floor_odds=MIN_SINGLE_ODDS,
+                        is_approved=True,
+                        confidence_stars="⭐️⭐️⭐️⭐️⭐️",
+                        model_prob=74.0,
+                        edge_ev=4.0,
+                        recommended_units=1.0,
+                        consensus_sources=["Footybett_Channel"],
+                        rationale="Recovered from live @Footybett channel post.",
+                        evidence=s_rec.get("league") or "Pro League",
+                        rotation_warning=None,
+                        search_url="",
+                        match_context=s_rec.get("league") or "Pro League",
+                        kickoff_str=s_rec.get("kickoff_str") or "",
+                        alt_bcgame_line=alt_str,
+                        published_to_channel=True,
+                        channel_message_id=p_mid,
+                        kickoff_epoch=ko_ep,
+                        published_at_epoch=pub_ep,
+                    )
+                    all_items[fk_new] = rec_item
+                    DailyLedgerManager.mark_locked_in_channel(f"pick:{fk_new}")
+                    changed += 1
+                continue
+
+            # 2) Open 2-Leg Safe Combo or $5 Mega Lotto
+            is_open_combo = first_ln.startswith("🎟️") and ("SAFE COMBO" in first_ln or "2-LEG" in first_ln or "3-LEG" in first_ln)
+            is_open_lotto = first_ln.startswith("🚀") and ("LOTTO" in first_ln or "MEGA" in first_ln)
+            if (is_open_combo or is_open_lotto) and p_date >= cutoff_d:
+                existing_cl = None
+                for it_ex in all_items.values():
+                    if it_ex.date_str == p_date and it_ex.is_combo and bool(it_ex.is_lotto_combo or it_ex.market_type == "lotto_parlay") == is_open_lotto:
+                        existing_cl = it_ex
+                        break
+                if existing_cl is not None:
+                    if int(getattr(existing_cl, "channel_message_id", 0) or 0) <= 1 or not existing_cl.published_to_channel:
+                        existing_cl.channel_message_id = p_mid
+                        existing_cl.published_to_channel = True
+                        DailyLedgerManager.mark_locked_in_channel(f"pick:{existing_cl.date_str}:{existing_cl.bet_key}")
+                        changed += 1
+                    continue
+
+                # Parse legs from numbered lines: `1. Team A vs Team B [League • Day HH:MM] ➔ Selection (@ 1.32)`
+                parsed_legs: List[Dict[str, Any]] = []
+                tot_odds = 1.0
+                for ln_c in txt.splitlines():
+                    m_lg_ln = re.match(r"^\d+\.\s*(.+?)\s+vs\s+(.+?)(?:\s*\[([^\]]*)\])?\s*➔\s*(.+?)\s*\(@\s*(\d+\.\d+)\)", ln_c.strip())
+                    if m_lg_ln:
+                        lh_r = to_bcgame_team_name(m_lg_ln.group(1).strip())
+                        la_r = to_bcgame_team_name(m_lg_ln.group(2).strip())
+                        meta_r = (m_lg_ln.group(3) or "").strip()
+                        sel_r = m_lg_ln.group(4).strip()
+                        od_r = float(m_lg_ln.group(5))
+                        mt_r, mln_r = PersonalStrategyBacktestAuditor._infer_market_and_line(sel_r)
+                        ko_part = meta_r.split("•")[-1].strip() if "•" in meta_r else ""
+                        l_ko_ep = LiveSportsbookAndStatsAPI._parse_utc_epoch_from_kickoff_text(p_date, ko_part)
+                        parsed_legs.append({
+                            "home": lh_r, "away": la_r, "league": meta_r.split("•")[0].strip() if meta_r else "",
+                            "kickoff": ko_part, "market_type": mt_r, "selection": sel_r, "line": mln_r,
+                            "odds": od_r, "kickoff_epoch": l_ko_ep,
+                        })
+                        tot_odds *= od_r
+                m_tot_od = re.search(r"(?:Total Odds|Odds)\s*:\s*(\d+\.\d+)", txt, re.IGNORECASE)
+                if m_tot_od:
+                    tot_odds = float(m_tot_od.group(1))
+                if len(parsed_legs) >= 2:
+                    pub_ep_c = 0.0
+                    if p.get("dt_iso"):
+                        dt_pc = parse_kickoff_utc(str(p["dt_iso"]))
+                        if dt_pc:
+                            pub_ep_c = float(dt_pc.timestamp())
+                    l_hash = hashlib.md5(f"{p_date}:{p_mid}".encode("utf-8")).hexdigest()[:8]
+                    if is_open_lotto:
+                        b_k = f"lotto_combo_{p_date}_{l_hash}"
+                        c_it = LedgerBetItem(
+                            bet_key=b_k, date_str=p_date,
+                            team_home="DAILY $5 MEGA SAFE-LIST COMBO", team_away=f"({len(parsed_legs)} Logical Cushions)",
+                            market_type="lotto_parlay", selection=f"{len(parsed_legs)}-Leg Logical Safe-Cushion Mega List ({tot_odds:.2f}x)",
+                            line=None, odds=round(tot_odds, 2), floor_odds=2.15, is_approved=True,
+                            confidence_stars=f"🚀 {len(parsed_legs)}-LEG MEGA CUSHION", model_prob=25.0, edge_ev=25.0,
+                            recommended_units=0.10, consensus_sources=["Footybett_Mega_Combo"],
+                            rationale="Recovered from live @Footybett Lotto post.", evidence="BC.Game Mega Cushion",
+                            rotation_warning=None, search_url="", match_context="Daily $5 Mega Combo",
+                            is_combo=True, is_lotto_combo=True, combo_legs=parsed_legs,
+                            published_to_channel=True, channel_message_id=p_mid, published_at_epoch=pub_ep_c,
+                        )
+                    else:
+                        b_k = f"safe_combo_{p_date}_{l_hash}"
+                        desc_c = " + ".join(f"{lg['home']} vs {lg['away']} ({lg['selection']})" for lg in parsed_legs)
+                        c_it = LedgerBetItem(
+                            bet_key=b_k, date_str=p_date,
+                            team_home="DAILY 2-LEG SAFE COMBO", team_away="(2 Ultra-Safe Cushions)",
+                            market_type="daily_parlay", selection=desc_c,
+                            line=None, odds=round(tot_odds, 2), floor_odds=1.45, is_approved=True,
+                            confidence_stars="⭐️⭐️⭐️⭐️⭐️", model_prob=85.0, edge_ev=20.0,
+                            recommended_units=1.0, consensus_sources=["Footybett_Safe_Combo"],
+                            rationale="Recovered from live @Footybett Safe Combo post.", evidence="BC.Game Safe Combo",
+                            rotation_warning=None, search_url="", match_context="Daily Safe Combo",
+                            is_combo=True, is_lotto_combo=False, combo_legs=parsed_legs,
+                            published_to_channel=True, channel_message_id=p_mid, published_at_epoch=pub_ep_c,
+                        )
+                    fk_c = f"{p_date}:{b_k}"
+                    all_items[fk_c] = c_it
+                    DailyLedgerManager.mark_locked_in_channel(f"pick:{fk_c}")
+                    changed += 1
+
+        # Pass B: Sync any already-posted Closed Result Cards or EOD Recaps so we never double-post!
+        eod_map = load_json_dict(EOD_MESSAGE_IDS_FILE)
+        eod_changed = False
+        for p in posts:
+            p_mid = int(p.get("msg_id") or 0)
+            p_date = str(p.get("date_str") or "").strip()
+            if p_mid <= 1 or (p_date and p_date < cutoff_d):
+                continue
+            cat, g_key, m_item = cls.classify_post(p, all_items)
+            if cat == "EOD_RECAP" and g_key and g_key >= TRACKING_START_DATE:
+                if int(eod_map.get(g_key) or 0) <= 1:
+                    eod_map[g_key] = p_mid
+                    DailyLedgerManager.mark_locked_in_channel(f"eod_recap_v31:{g_key}")
+                    eod_changed = True
+            elif cat in ("SINGLE_CLOSED", "COMBO_CLOSED", "LOTTO_CLOSED") and m_item is not None:
+                fk_m = f"{m_item.date_str}:{m_item.bet_key}"
+                if not m_item.published_result_to_channel or int(getattr(m_item, "result_message_id", 0) or 0) <= 1:
+                    m_item.published_result_to_channel = True
+                    m_item.result_message_id = p_mid
+                    DailyLedgerManager.mark_locked_in_channel(f"result:{fk_m}")
+                    changed += 1
+
+        if eod_changed:
+            save_json_dict(EOD_MESSAGE_IDS_FILE, eod_map)
+        if changed > 0:
+            DailyLedgerManager.save_all_items(all_items)
+            logger.info("Reconciled %d recent @Footybett post(s) into local ledger", changed)
+        return changed
+
     @staticmethod
     def extract_channel_handle(channel_id_str: str) -> str:
         s = str(channel_id_str or "@Footybett").strip()
@@ -9795,7 +10227,7 @@ class ChannelHistoryCleaner:
         # on a recent date (`>= 2026-11-26`) and matches ZERO ledger item within ±3 days of `p_date`
         # (e.g. a Nov 15 `Granada CF vs UD Las Palmas` result accidentally posted on Nov 27!), classify it as clutter to delete!
         if is_closed_header and (not p_date or p_date >= "2026-11-26") and any(
-            h_kw in first_line for h_kw in ("SINGLE BET WON", "SINGLE BET LOST", "SINGLE BET PUSH", "SINGLE BET REFUNDED", "OPTIONAL 2-LEG", "OPTIONAL $5 LOTTO")
+            h_kw in first_line for h_kw in ("SINGLE BET WON", "SINGLE BET LOST", "SINGLE BET PUSH", "SINGLE BET REFUNDED", "MATCH CANCELED", "OPTIONAL 2-LEG", "OPTIONAL $5 LOTTO")
         ):
             return "PRE_RESET_OR_CLUTTER", f"orphan_result_{post['msg_id']}", None
 
@@ -10826,7 +11258,7 @@ class PersonalStrategyBacktestAuditor:
                 continue
             up = txt.upper()
             # Closed single result card: `⚽ Team A vs Team B ➔ 2-1 (FT)` + `• 9 Corners`
-            if any(h in up for h in ("SINGLE BET WON", "SINGLE BET LOST", "SINGLE BET PUSH", "SINGLE BET REFUNDED")):
+            if any(h in up for h in ("SINGLE BET WON", "SINGLE BET LOST", "SINGLE BET PUSH", "SINGLE BET REFUNDED", "MATCH CANCELED")):
                 m_vs = re.search(r"⚽\s*(.+?)\s+vs\.?\s+(.+?)\s*➔\s*(\d+)\s*-\s*(\d+)\s*\(([^)]+)\)", txt, re.IGNORECASE)
                 if m_vs and "FT" in m_vs.group(5).upper():
                     h_c = to_bcgame_team_name(m_vs.group(1).strip())
@@ -12464,6 +12896,10 @@ class TelegramBotClient:
 
     def sync_and_publish_to_footybett(self) -> int:
         with self.channel_publish_lock:
+            try:
+                ChannelHistoryCleaner.reconcile_recent_channel_posts_into_ledger(days_back=3)
+            except Exception as rec_err:
+                logger.warning("Recent channel reconcile warning: %s", rec_err)
             DailyLedgerManager.purge_unpublished_stale_drafts()
             LiveSportsbookAndStatsAPI.grade_ledger_items()
             DailyLedgerManager.purge_unpublished_stale_drafts()
@@ -12563,11 +12999,9 @@ class TelegramBotClient:
                     continue
 
                 if item.settlement in ["WON ✅", "LOST ❌", "PUSH ➖"]:
-                    # v41.3 5-LOCK IRONCLAD RESULT PUBLISHER GATE:
-                    # 1. NEVER send a brand-new result card for historical dates (`< active_date`, except overnight
-                    #    `yesterday_date` kickoffs before `10:00 UTC` / `12:00 Local`)!
-                    now_u_hr = datetime.datetime.now(datetime.timezone.utc).hour
-                    is_live_eligible_date = (item.date_str == active_date) or (item.date_str == yesterday_date and now_u_hr < 14)
+                    # v50.0 3-DAY RESULT & 24H-POSTPONEMENT CATCH-UP GATE (older historical weeks `< two_days_ago` stay 100% frozen!):
+                    two_days_ago_d = shift_date_str(active_date, -2)
+                    is_live_eligible_date = item.date_str >= two_days_ago_d
                     parent_open_mid = int(getattr(item, "channel_message_id", 0) or 0)
                     existing_res_mid = int(getattr(item, "result_message_id", 0) or 0)
 
@@ -12613,20 +13047,28 @@ class TelegramBotClient:
             if updated:
                 DailyLedgerManager.save_all_items(all_items)
 
-            for check_d in sorted({yesterday_date, active_date}):
+            two_days_ago_eod = shift_date_str(active_date, -2)
+            for check_d in sorted({two_days_ago_eod, yesterday_date, active_date}):
                 if check_d < TRACKING_START_DATE:
                     continue
-                day_picks = [
+                day_all_posted = [
                     i for i in all_items.values()
                     if i.date_str == check_d
                     and i.is_approved
-                    and i.published_to_channel
-                    and not BankrollStakeSizer.is_optional_combo_or_lotto(i)
+                    and (i.published_to_channel or int(getattr(i, "channel_message_id", 0) or 0) > 1)
                 ]
+                day_picks = [i for i in day_all_posted if not BankrollStakeSizer.is_optional_combo_or_lotto(i)]
                 if not day_picks:
                     continue
-                settled_day = [i for i in day_picks if i.settlement in ["WON ✅", "LOST ❌", "PUSH ➖"]]
-                if len(settled_day) == len(day_picks) and len(settled_day) >= 1:
+                settled_singles_day = [i for i in day_picks if i.settlement in ["WON ✅", "LOST ❌", "PUSH ➖"]]
+                settled_all_day = [i for i in day_all_posted if i.settlement in ["WON ✅", "LOST ❌", "PUSH ➖"]]
+                # Wait for ALL posted items on `check_d` (Singles + Safe Combo + Lotto) to settle on `active_date` before sending EOD Recap;
+                # for past days (`< active_date`), post once all Singles are settled and auto-edit in-place if a late side ticket settles!
+                ready_for_eod = (
+                    (len(settled_all_day) == len(day_all_posted) and len(settled_singles_day) >= 1)
+                    or (check_d < active_date and len(settled_singles_day) == len(day_picks) and len(settled_singles_day) >= 1)
+                )
+                if ready_for_eod:
                     recap_card = BetSlipCardFormatter.format_end_of_day_channel_recap(check_d)
                     eod_lock_key = f"eod_recap_v31:{check_d}"
                     recap_hash = hashlib.md5(recap_card.encode("utf-8")).hexdigest()[:8]
@@ -12637,7 +13079,7 @@ class TelegramBotClient:
                             if ok_ed:
                                 DailyLedgerManager.mark_locked_in_channel(eod_lock_key)
                                 DailyLedgerManager.mark_locked_in_channel(f"{eod_lock_key}:{recap_hash}")
-                    elif not DailyLedgerManager.is_locked_in_channel(eod_lock_key) and (check_d == active_date or datetime.datetime.now(datetime.timezone.utc).hour < 14):
+                    elif not DailyLedgerManager.is_locked_in_channel(eod_lock_key):
                         new_eod_mid = self.send_message(PUBLISH_CHANNEL_ID, recap_card, remove_kb=False)
                         if new_eod_mid:
                             if new_eod_mid > 1:
@@ -12664,7 +13106,7 @@ class TelegramBotClient:
             return []
 
     def background_worker_loop(self):
-        logger.info("Footybett v49.0 Full Daily Portfolio (4 Singles + Safe Combo + $5 Lotto) Worker started...")
+        logger.info("Footybett v50.0 Full Portfolio + 24h Midnight Push-Refund + 3-Day Result Sync Worker started...")
         time.sleep(3)
         if not DailyLedgerManager.is_locked_in_channel("clean_bottom_kb_v44_done"):
             try:
@@ -12717,7 +13159,7 @@ class TelegramBotClient:
         watcher_thread = threading.Thread(target=self.background_worker_loop, daemon=True)
         watcher_thread.start()
 
-        logger.info("Bot listener running (v49.0 Full 4-Single Portfolio + Safe Combo + $5 Lotto)...")
+        logger.info("Bot listener running (v50.0 24h Postponed Push-Refund + Full Combo/Lotto Result Sync)...")
         offset = None
 
         while True:
@@ -13014,7 +13456,13 @@ class TelegramBotClient:
                 if isinstance(chat_id, int) and chat_id > 0:
                     def handle_clean_view(cid, cmd_l):
                         if cmd_l == "/results":
-                            LiveSportsbookAndStatsAPI.grade_ledger_items()
+                            ChannelHistoryCleaner._last_recent_reconcile_ts = 0.0
+                            self.sync_and_publish_to_footybett()
+                            y_str = DailyLedgerManager.get_yesterday_str()
+                            y_items = [i for i in DailyLedgerManager.load_all_history_items().values() if i.date_str == y_str and (i.published_to_channel or int(getattr(i, "channel_message_id", 0) or 0) > 1)]
+                            y_block = (BetSlipCardFormatter.format_end_of_day_channel_recap(y_str) + "\n\n") if y_items else ""
+                            self.send_message(cid, y_block + BetSlipCardFormatter.format_clean_today_and_total())
+                            return
                         DailyLedgerManager.purge_unpublished_stale_drafts()
                         self.send_message(cid, BetSlipCardFormatter.format_clean_today_and_total())
                     threading.Thread(target=handle_clean_view, args=[chat_id, low_t], daemon=True).start()
