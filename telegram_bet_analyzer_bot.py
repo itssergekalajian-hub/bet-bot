@@ -2453,8 +2453,12 @@ class DailyLedgerManager:
                 full_key = f"{item.date_str}:{item.bet_key}"
                 if cls.is_locked_in_channel(f"pick:{full_key}") or cls.is_locked_in_channel(f"pick_v26:{full_key}"):
                     item.published_to_channel = True
+                two_d_ago_load = shift_date_str(cls.get_active_date_str(), -2)
                 if item.settlement != "PENDING" and cls.is_locked_in_channel(f"result:{full_key}"):
-                    item.published_result_to_channel = True
+                    if item.date_str < two_d_ago_load or int(getattr(item, "result_message_id", 0) or 0) > 1:
+                        item.published_result_to_channel = True
+                    else:
+                        item.published_result_to_channel = False
                 items[full_key] = item
             except Exception:
                 needs_save = True
@@ -2525,7 +2529,9 @@ class DailyLedgerManager:
         full_key = f"{item.date_str}:{item.bet_key}"
         if cls.is_locked_in_channel(f"pick:{full_key}"):
             item.published_to_channel = True
-        if cls.is_locked_in_channel(f"result:{full_key}"):
+        if cls.is_locked_in_channel(f"result:{full_key}") and (
+            item.date_str < shift_date_str(cls.get_active_date_str(), -2) or int(getattr(item, "result_message_id", 0) or 0) > 1
+        ):
             item.published_result_to_channel = True
 
         if full_key in all_items:
@@ -3055,7 +3061,9 @@ class LiveSportsbookAndStatsAPI:
         #    (`hours_left > -1.716`). Any match < 103 minutes after kickoff is strictly STILL ONGOING (`LIVE`)!
         FINAL_STATUS_NAMES = {
             "STATUS_FULL_TIME", "STATUS_FINAL", "STATUS_FINAL_AET", "STATUS_FINAL_PEN",
-            "STATUS_AFTER_PENALTIES", "STATUS_FULL_TIME_AET", "STATUS_END_OF_REGULATION"
+            "STATUS_AFTER_PENALTIES", "STATUS_FULL_TIME_AET", "STATUS_END_OF_REGULATION",
+            "STATUS_FINAL_AGT", "STATUS_FINAL_ET", "STATUS_FINAL_OT", "STATUS_AFTER_EXTRA_TIME",
+            "STATUS_SHOOTOUT_FINAL", "STATUS_FULL_TIME_PEN"
         }
         elapsed_min_since_ko = ((now_utc - kickoff_dt).total_seconds() / 60.0) if kickoff_dt else 999.0
         HARD_VOID_TOKENS = ("POSTPON", "CANCEL", "ABANDON", "VOID", "AWARDED", "WALKOVER")
@@ -3079,11 +3087,16 @@ class LiveSportsbookAndStatsAPI:
 
         NON_FINAL_TOKENS = ("SUSP", "DELAY", "POSTPON", "ABANDON", "CANCEL", "HALF", "1ST", "2ND", "INTERRUPT", "TBD")
         has_non_final_tok = any(tok in st_name or tok in sd_up for tok in NON_FINAL_TOKENS) or bool(re.search(r"\d+['’]", sd_up))
+        is_final_sd = (
+            sd_up in {"FT", "AET", "PEN", "FINAL", "FULL TIME", "FT-AET", "FT-PEN", "FINAL/OT", "FINAL/AET", "FINAL/PEN", "AFTER EXTRA TIME"}
+            or sd_up.startswith(("FT-", "FT/", "FINAL/", "FINAL "))
+            or any(fk_w in st_name for fk_w in ("FINAL", "FULL_TIME", "AFTER_EXTRA", "AFTER_PEN", "SHOOTOUT_FINAL"))
+        )
         explicit_ft = (
             completed is True
             and not has_non_final_tok
             and not is_postponed_or_cancelled
-            and (st_name in FINAL_STATUS_NAMES or sd_up in {"FT", "AET", "PEN", "FINAL", "FULL TIME"})
+            and (st_name in FINAL_STATUS_NAMES or is_final_sd)
         )
         truly_finished = bool(explicit_ft and elapsed_min_since_ko >= 103.0)
         is_currently_live = bool(
@@ -3092,8 +3105,28 @@ class LiveSportsbookAndStatsAPI:
             and (state == "in" or (0.0 <= elapsed_min_since_ko < 135.0))
         )
 
+        # Sportsbook 90-Minute Regulation Rule: If Cup match finished After Extra Time / Penalties (`AET` / `PEN`)
+        # and ESPN provides period `linescores` (`[1H, 2H, ET...]`), settle Main Tab markets on 90m regulation score!
+        is_aet_or_pen = truly_finished and any(
+            et_k in st_name or et_k in sd_up or et_k in st_desc
+            for et_k in ("AET", "AGT", "PEN", "EXTRA", "SHOOTOUT", "FINAL_ET", "FINAL_OT", "FINAL/OT")
+        )
+        aet_suffix = ""
+        if is_aet_or_pen:
+            h_ls = home_c.get("linescores")
+            a_ls = away_c.get("linescores")
+            if isinstance(h_ls, list) and isinstance(a_ls, list) and len(h_ls) >= 2 and len(a_ls) >= 2 and (len(h_ls) >= 3 or len(a_ls) >= 3):
+                try:
+                    reg_h = int(float(h_ls[0].get("value", 0) or 0) + float(h_ls[1].get("value", 0) or 0))
+                    reg_a = int(float(a_ls[0].get("value", 0) or 0) + float(a_ls[1].get("value", 0) or 0))
+                    if (reg_h, reg_a) != (h_score, a_score):
+                        aet_suffix = f" • {h_score}-{a_score} AET"
+                    h_score, a_score = reg_h, reg_a
+                except Exception:
+                    pass
+
         if truly_finished:
-            status_code = "FT"
+            status_code = f"FT{aet_suffix}"
         elif is_postponed_or_cancelled:
             status_code = postpone_label
         elif is_currently_live:
@@ -3530,6 +3563,26 @@ class LiveSportsbookAndStatsAPI:
         return True
 
     @classmethod
+    def _fetch_espn_event_by_id(cls, event_id: str) -> Optional[Dict[str, Any]]:
+        ev_id = str(event_id or "").strip()
+        if not ev_id or not ev_id.isdigit():
+            return None
+        try:
+            url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/summary?event={ev_id}"
+            raw = _http_request_bytes(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
+            data = json.loads(raw.decode("utf-8"))
+            hdr = data.get("header") or {}
+            comps = hdr.get("competitions") or []
+            if comps:
+                ev_wrap = {"id": ev_id, "date": comps[0].get("date", ""), "competitions": comps}
+                lg_n = ((hdr.get("league") or {}).get("name") or "Football") if isinstance(hdr.get("league"), dict) else "Football"
+                lg_s = ((hdr.get("league") or {}).get("slug") or "all") if isinstance(hdr.get("league"), dict) else "all"
+                return cls._parse_espn_event(ev_wrap, str(lg_n), str(lg_s), 10, datetime.datetime.now(datetime.timezone.utc))
+        except Exception:
+            pass
+        return None
+
+    @classmethod
     def _find_matching_fixture_for_bet(
         cls,
         home: str,
@@ -3759,6 +3812,13 @@ class LiveSportsbookAndStatsAPI:
                     all_candidates,
                     expected_event_id=getattr(item, "event_id", "") or ""
                 )
+
+                if not matched and getattr(item, "event_id", ""):
+                    by_id_fx = cls._fetch_espn_event_by_id(str(item.event_id))
+                    if by_id_fx and teams_match(item.team_home, by_id_fx["home"]) and teams_match(item.team_away, by_id_fx["away"]):
+                        matched, swapped = by_id_fx, False
+                    elif by_id_fx and teams_match(item.team_home, by_id_fx["away"]) and teams_match(item.team_away, by_id_fx["home"]):
+                        matched, swapped = by_id_fx, True
 
                 is_postponed_single = False
                 if matched:
@@ -9840,27 +9900,30 @@ class ChannelHistoryCleaner:
     """
 
     @classmethod
-    def reconcile_recent_channel_posts_into_ledger(cls, days_back: int = 3) -> int:
+    def reconcile_recent_channel_posts_into_ledger(cls, days_back: int = 3, force: bool = False) -> int:
         """
-        v50.0 Live Channel -> Ledger Auto-Recovery (Zero Lost Bets / Combos / Lottos):
+        v50.1 Live Channel -> Ledger Auto-Recovery & False-Lock Self-Healer:
         Scans the most recent pages of `https://t.me/s/Footybett` for the last `days_back` days.
         1. Binds `channel_message_id` & `published_to_channel = True` on any matching ledger item whose ID was missing.
         2. Reconstructs any missing `🟢 SINGLE BET`, `🎟️ OPTIONAL 2-LEG SAFE COMBO`, or `🚀 OPTIONAL $5 MEGA SAFE-LIST LOTTO`
-           that was posted on `@Footybett` (e.g. before a git pull/restart) so it is graded and gets its Result Reply + EOD Recap!
-        3. Marks `published_result_to_channel = True` on items that ALREADY have a closed result card on `@Footybett` so zero duplicates fire!
+           that was posted on `@Footybett` so it is graded and gets its Result Reply + EOD Recap!
+        3. Verifies ACTUAL Closed Result Cards & EOD Recaps on `@Footybett`: clears any false `published_result_to_channel`
+           or hijacked `result_message_id` / `result:` lock on recent 3-day items that do NOT have a result card on `@Footybett`!
         """
         now_t = time.time()
         last_ts = getattr(cls, "_last_recent_reconcile_ts", 0.0)
-        if (now_t - last_ts) < 300.0:
+        if (not force) and (now_t - last_ts) < 180.0:
             return 0
         cls._last_recent_reconcile_ts = now_t
 
-        posts = cls.fetch_all_channel_posts(PUBLISH_CHANNEL_ID, max_pages=3)
+        posts = cls.fetch_all_channel_posts(PUBLISH_CHANNEL_ID, max_pages=4)
         if not posts:
             return 0
 
         active_d = DailyLedgerManager.get_active_date_str()
-        cutoff_d = shift_date_str(active_d, -max(1, days_back))
+        two_days_ago_d = shift_date_str(active_d, -2)
+        yesterday_d = shift_date_str(active_d, -1)
+        cutoff_d = shift_date_str(active_d, -max(2, days_back))
         all_items = DailyLedgerManager.load_all_history_items()
         changed = 0
 
@@ -9881,12 +9944,23 @@ class ChannelHistoryCleaner:
                 h_s, a_s = s_rec["home"], s_rec["away"]
                 matched_it = None
                 for it_ex in all_items.values():
-                    if not it_ex.is_combo and not it_ex.is_lotto_combo and cls._dates_close(it_ex.date_str, d_s, 1):
-                        if teams_match(h_s, it_ex.team_home) and teams_match(a_s, it_ex.team_away):
-                            matched_it = it_ex
-                            break
+                    if not it_ex.is_combo and not it_ex.is_lotto_combo and int(getattr(it_ex, "channel_message_id", 0) or 0) == p_mid:
+                        matched_it = it_ex
+                        break
+                if matched_it is None:
+                    for it_ex in all_items.values():
+                        if not it_ex.is_combo and not it_ex.is_lotto_combo and it_ex.date_str == d_s:
+                            if teams_match(h_s, it_ex.team_home) and teams_match(a_s, it_ex.team_away):
+                                matched_it = it_ex
+                                break
+                if matched_it is None:
+                    for it_ex in all_items.values():
+                        if not it_ex.is_combo and not it_ex.is_lotto_combo and cls._dates_close(it_ex.date_str, d_s, 1):
+                            if teams_match(h_s, it_ex.team_home) and teams_match(a_s, it_ex.team_away):
+                                matched_it = it_ex
+                                break
                 if matched_it is not None:
-                    if int(getattr(matched_it, "channel_message_id", 0) or 0) <= 1 or not matched_it.published_to_channel:
+                    if int(getattr(matched_it, "channel_message_id", 0) or 0) != p_mid or not matched_it.published_to_channel:
                         matched_it.channel_message_id = p_mid
                         matched_it.published_to_channel = True
                         DailyLedgerManager.mark_locked_in_channel(f"pick:{matched_it.date_str}:{matched_it.bet_key}")
@@ -9925,7 +9999,7 @@ class ChannelHistoryCleaner:
                         rationale="Recovered from live @Footybett channel post.",
                         evidence=s_rec.get("league") or "Pro League",
                         rotation_warning=None,
-                        search_url="",
+                        search_url=str((p.get("bc_urls") or [""])[0] or ""),
                         match_context=s_rec.get("league") or "Pro League",
                         kickoff_str=s_rec.get("kickoff_str") or "",
                         alt_bcgame_line=alt_str,
@@ -9949,16 +10023,17 @@ class ChannelHistoryCleaner:
                         existing_cl = it_ex
                         break
                 if existing_cl is not None:
-                    if int(getattr(existing_cl, "channel_message_id", 0) or 0) <= 1 or not existing_cl.published_to_channel:
+                    if int(getattr(existing_cl, "channel_message_id", 0) or 0) != p_mid or not existing_cl.published_to_channel:
                         existing_cl.channel_message_id = p_mid
                         existing_cl.published_to_channel = True
                         DailyLedgerManager.mark_locked_in_channel(f"pick:{existing_cl.date_str}:{existing_cl.bet_key}")
                         changed += 1
                     continue
 
-                # Parse legs from numbered lines: `1. Team A vs Team B [League • Day HH:MM] ➔ Selection (@ 1.32)`
                 parsed_legs: List[Dict[str, Any]] = []
                 tot_odds = 1.0
+                bc_urls_list = list(p.get("bc_urls") or [])
+                leg_u_idx = 0
                 for ln_c in txt.splitlines():
                     m_lg_ln = re.match(r"^\d+\.\s*(.+?)\s+vs\s+(.+?)(?:\s*\[([^\]]*)\])?\s*➔\s*(.+?)\s*\(@\s*(\d+\.\d+)\)", ln_c.strip())
                     if m_lg_ln:
@@ -9970,10 +10045,12 @@ class ChannelHistoryCleaner:
                         mt_r, mln_r = PersonalStrategyBacktestAuditor._infer_market_and_line(sel_r)
                         ko_part = meta_r.split("•")[-1].strip() if "•" in meta_r else ""
                         l_ko_ep = LiveSportsbookAndStatsAPI._parse_utc_epoch_from_kickoff_text(p_date, ko_part)
+                        lg_url = bc_urls_list[leg_u_idx] if leg_u_idx < len(bc_urls_list) else ""
+                        leg_u_idx += 1
                         parsed_legs.append({
                             "home": lh_r, "away": la_r, "league": meta_r.split("•")[0].strip() if meta_r else "",
                             "kickoff": ko_part, "market_type": mt_r, "selection": sel_r, "line": mln_r,
-                            "odds": od_r, "kickoff_epoch": l_ko_ep,
+                            "odds": od_r, "kickoff_epoch": l_ko_ep, "bcgame_url": lg_url,
                         })
                         tot_odds *= od_r
                 m_tot_od = re.search(r"(?:Total Odds|Odds)\s*:\s*(\d+\.\d+)", txt, re.IGNORECASE)
@@ -10020,9 +10097,14 @@ class ChannelHistoryCleaner:
                     DailyLedgerManager.mark_locked_in_channel(f"pick:{fk_c}")
                     changed += 1
 
-        # Pass B: Sync any already-posted Closed Result Cards or EOD Recaps so we never double-post!
+        # Pass B: Sync actual Closed Result Cards & EOD Recaps on `@Footybett`, AND clear any false/hijacked locks
+        # on recent 3-day items (`>= two_days_ago_d`) that do NOT have a closed result card on `@Footybett`!
         eod_map = load_json_dict(EOD_MESSAGE_IDS_FILE)
         eod_changed = False
+        actual_closed_by_fk: Dict[str, int] = {}
+        actual_eod_by_date: Dict[str, int] = {}
+        earliest_post_date = min((str(p.get("date_str") or "9999") for p in posts if p.get("date_str")), default="9999")
+
         for p in posts:
             p_mid = int(p.get("msg_id") or 0)
             p_date = str(p.get("date_str") or "").strip()
@@ -10030,30 +10112,51 @@ class ChannelHistoryCleaner:
                 continue
             cat, g_key, m_item = cls.classify_post(p, all_items)
             if cat == "EOD_RECAP" and g_key and g_key >= TRACKING_START_DATE:
-                if int(eod_map.get(g_key) or 0) <= 1:
+                actual_eod_by_date[g_key] = p_mid
+                if int(eod_map.get(g_key) or 0) != p_mid:
                     eod_map[g_key] = p_mid
                     DailyLedgerManager.mark_locked_in_channel(f"eod_recap_v31:{g_key}")
                     eod_changed = True
             elif cat in ("SINGLE_CLOSED", "COMBO_CLOSED", "LOTTO_CLOSED") and m_item is not None:
                 fk_m = f"{m_item.date_str}:{m_item.bet_key}"
-                if not m_item.published_result_to_channel or int(getattr(m_item, "result_message_id", 0) or 0) <= 1:
+                actual_closed_by_fk[fk_m] = p_mid
+                if not m_item.published_result_to_channel or int(getattr(m_item, "result_message_id", 0) or 0) != p_mid:
                     m_item.published_result_to_channel = True
                     m_item.result_message_id = p_mid
                     DailyLedgerManager.mark_locked_in_channel(f"result:{fk_m}")
                     changed += 1
 
+        # Self-heal false/hijacked result locks for recent 3-day items when scraped window covers `two_days_ago_d`
+        if earliest_post_date <= yesterday_d:
+            for fk_chk, it_chk in all_items.items():
+                if it_chk.date_str >= max(two_days_ago_d, earliest_post_date) and fk_chk not in actual_closed_by_fk:
+                    if it_chk.published_result_to_channel or int(getattr(it_chk, "result_message_id", 0) or 0) > 1 or DailyLedgerManager.is_locked_in_channel(f"result:{fk_chk}"):
+                        it_chk.published_result_to_channel = False
+                        it_chk.result_message_id = None
+                        DailyLedgerManager.unlock_in_channel(f"result:{fk_chk}")
+                        changed += 1
+            for d_eod_chk in (two_days_ago_d, yesterday_d):
+                if d_eod_chk >= earliest_post_date and d_eod_chk not in actual_eod_by_date:
+                    if d_eod_chk in eod_map or DailyLedgerManager.is_locked_in_channel(f"eod_recap_v31:{d_eod_chk}"):
+                        eod_map.pop(d_eod_chk, None)
+                        DailyLedgerManager.unlock_in_channel(f"eod_recap_v31:{d_eod_chk}")
+                        eod_changed = True
+
         if eod_changed:
             save_json_dict(EOD_MESSAGE_IDS_FILE, eod_map)
         if changed > 0:
             DailyLedgerManager.save_all_items(all_items)
-            logger.info("Reconciled %d recent @Footybett post(s) into local ledger", changed)
+            logger.info("Reconciled %d recent @Footybett post/lock state(s) into local ledger", changed)
         return changed
 
     @staticmethod
     def extract_channel_handle(channel_id_str: str) -> str:
         s = str(channel_id_str or "@Footybett").strip()
         s = re.sub(r"^https?://t\.me/(?:s/)?", "", s, flags=re.IGNORECASE)
-        return s.lstrip("@").split("/")[0].split("?")[0].strip()
+        clean_h = s.lstrip("@").split("/")[0].split("?")[0].strip()
+        if not clean_h or clean_h.startswith("-100") or clean_h.lstrip("-").isdigit():
+            return os.environ.get("PUBLIC_CHANNEL_HANDLE", "Footybett").lstrip("@").strip() or "Footybett"
+        return clean_h
 
     @classmethod
     def parse_channel_preview_html(cls, raw_html: str, handle: str) -> List[Dict[str, Any]]:
@@ -10067,6 +10170,7 @@ class ChannelHistoryCleaner:
             block = m.group(2)
             m_txt = re.search(r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', block, re.DOTALL)
             raw_t = m_txt.group(1) if m_txt else ""
+            bc_urls = re.findall(r'href="(https://bc\.game/[^"]+)"', raw_t, flags=re.IGNORECASE)
             raw_t = re.sub(r"<br\s*/?>", "\n", raw_t, flags=re.IGNORECASE)
             clean_t = html.unescape(re.sub(r"<[^>]+>", "", raw_t)).strip()
 
@@ -10077,14 +10181,15 @@ class ChannelHistoryCleaner:
                 "msg_id": msg_id,
                 "date_str": date_str,
                 "dt_iso": dt_iso,
-                "text": clean_t
+                "text": clean_t,
+                "bc_urls": bc_urls,
             })
         return posts
 
     @classmethod
     def fetch_all_channel_posts(cls, channel_id_str: str, max_pages: int = 12) -> List[Dict[str, Any]]:
         handle = cls.extract_channel_handle(channel_id_str)
-        if not handle or handle.startswith("-100"):
+        if not handle:
             return []
 
         by_id: Dict[int, Dict[str, Any]] = {}
@@ -10130,35 +10235,41 @@ class ChannelHistoryCleaner:
         except Exception:
             return True
 
+    @staticmethod
+    def _date_diff_days(later_d: str, earlier_d: str) -> int:
+        if not later_d or not earlier_d:
+            return 0
+        try:
+            dt_l = datetime.datetime.strptime(later_d[:10], "%Y-%m-%d")
+            dt_e = datetime.datetime.strptime(earlier_d[:10], "%Y-%m-%d")
+            return (dt_l - dt_e).days
+        except Exception:
+            return 0
+
     @classmethod
     def classify_post(cls, post: Dict[str, Any], all_items: Dict[str, LedgerBetItem]) -> Tuple[str, str, Optional[LedgerBetItem]]:
         """
-        Returns `(category, group_key, matched_ledger_item)` where category is one of:
-          - `GUIDE`
-          - `EOD_RECAP`
-          - `LOTTO_OPEN` / `LOTTO_CLOSED`
-          - `COMBO_OPEN` / `COMBO_CLOSED`
-          - `SINGLE_OPEN` / `SINGLE_CLOSED`
-          - `PRE_RESET_OR_CLUTTER`
-          - `UNMATCHED_KEEP`
+        v50.1 Collision-Proof Channel Post Classifier:
+        - NEVER groups Open Combos or Open Lottos from different dates together (`it.date_str == p_date` required)!
+        - Matches Closed Lotto & Closed Safe Combo cards strictly by `result_message_id`, exact printed multiplier/leg count
+          (e.g. `5-Leg ... (3.40x)` vs `6-Leg ... (5.04x)`), or verified leg team names (`hits >= 1`)!
         """
         txt = post.get("text", "").strip()
         up = txt.upper()
         p_date = post.get("date_str", "")
+        p_mid = int(post.get("msg_id") or 0)
 
         if not txt:
-            return "PRE_RESET_OR_CLUTTER", f"empty_{post['msg_id']}", None
+            return "PRE_RESET_OR_CLUTTER", f"empty_{p_mid}", None
 
         if "OFFICIAL @FOOTYBETT GUIDE" in up or "HOW OUR DAILY BETS WORK" in up:
             return "GUIDE", "pinned_guide", None
 
-        # Pre-tracking clutter before 2026-11-15
         m_explicit_date = re.search(r"(202\d-\d{2}-\d{2})", txt)
         explicit_d = m_explicit_date.group(1) if m_explicit_date else ""
         if (explicit_d and explicit_d < TRACKING_START_DATE) or (not explicit_d and p_date and p_date < TRACKING_START_DATE):
-            return "PRE_RESET_OR_CLUTTER", f"old_{post['msg_id']}", None
+            return "PRE_RESET_OR_CLUTTER", f"old_{p_mid}", None
 
-        # End-of-Day Recap
         if "END OF DAY" in up or "DAILY RECAP" in up or "END-OF-DAY" in up:
             recap_d = explicit_d or p_date
             return "EOD_RECAP", recap_d, None
@@ -10166,45 +10277,107 @@ class ChannelHistoryCleaner:
         first_line = up.splitlines()[0] if up.splitlines() else up
         is_closed_header = any(
             kw in first_line for kw in [
-                "WON", "LOST", "PUSH", "HIT", "SETTLED", "CORRECTION", "✅", "❌", "➖", "🎉"
+                "WON", "LOST", "PUSH", "REFUNDED", "CANCELED", "POSTPONED", "HIT", "SETTLED", "CORRECTION", "✅", "❌", "➖", "🎉"
             ]
         ) and not first_line.startswith("🟢") and not first_line.startswith("🎟️ DAILY") and not first_line.startswith("🎟️ OPTIONAL 2-LEG SAFE COMBO —") and not first_line.startswith("🚀 DAILY") and not first_line.startswith("🚀 BONUS $5 MEGA") and not first_line.startswith("🚀 OPTIONAL $5 MEGA")
 
-        # Lotto Cards
+        # 0. Exact saved `channel_message_id` / `result_message_id` match first!
+        if p_mid > 1:
+            for fk_ex, it_ex in all_items.items():
+                is_lot_ex = bool(it_ex.is_lotto_combo or it_ex.market_type == "lotto_parlay")
+                if not is_closed_header and int(getattr(it_ex, "channel_message_id", 0) or 0) == p_mid:
+                    c_lbl = "LOTTO_OPEN" if is_lot_ex else ("COMBO_OPEN" if it_ex.is_combo else "SINGLE_OPEN")
+                    return c_lbl, fk_ex, it_ex
+                if is_closed_header and int(getattr(it_ex, "result_message_id", 0) or 0) == p_mid:
+                    # Verify Lotto/Combo text actually matches `it_ex` before trusting a stale hijacked `result_message_id`!
+                    if is_lot_ex:
+                        m_leg_n = re.search(r"(\d+)-LEG", up)
+                        if m_leg_n and it_ex.combo_legs and int(m_leg_n.group(1)) != len(it_ex.combo_legs):
+                            continue
+                    c_lbl = "LOTTO_CLOSED" if is_lot_ex else ("COMBO_CLOSED" if it_ex.is_combo else "SINGLE_CLOSED")
+                    return c_lbl, fk_ex, it_ex
+
+        # 1. Lotto Cards
         if "LOTTO" in up or "MEGA SAFE-LIST" in up or "MEGA COMBO" in up:
-            lottos = [
-                it for it in all_items.values()
-                if (it.is_lotto_combo or it.market_type == "lotto_parlay") and cls._dates_close(it.date_str, p_date, 2)
-            ]
-            lottos.sort(key=lambda x: abs((datetime.datetime.strptime(x.date_str, "%Y-%m-%d") - datetime.datetime.strptime(p_date or x.date_str, "%Y-%m-%d")).days) if p_date else 0)
-            matched_lotto = lottos[0] if lottos else None
-            g_key = f"{matched_lotto.date_str}:{matched_lotto.bet_key}" if matched_lotto else f"lotto_{p_date}"
-            return ("LOTTO_CLOSED" if is_closed_header else "LOTTO_OPEN"), g_key, matched_lotto
+            all_lottos = [it for it in all_items.values() if (it.is_lotto_combo or it.market_type == "lotto_parlay")]
+            if not is_closed_header:
+                exact_day_lottos = [it for it in all_lottos if (not p_date or it.date_str == p_date)]
+                matched_lotto = exact_day_lottos[0] if exact_day_lottos else None
+                g_key = f"{matched_lotto.date_str}:{matched_lotto.bet_key}" if matched_lotto else f"lotto_open_{p_mid}"
+                return "LOTTO_OPEN", g_key, matched_lotto
+            else:
+                # Match Closed Lotto by exact printed `(X.XXx)` original multiplier and/or `N-Leg` count within 0..3 days after `it.date_str`
+                m_orig_mult = re.search(r"\((\d+\.\d+)x\)", txt, re.IGNORECASE)
+                orig_mult_str = m_orig_mult.group(1) if m_orig_mult else ""
+                m_leg_cnt = re.search(r"(\d+)-Leg", txt, re.IGNORECASE)
+                leg_cnt_val = int(m_leg_cnt.group(1)) if m_leg_cnt else 0
+                cand_lottos = [
+                    it for it in all_lottos
+                    if (not p_date or 0 <= cls._date_diff_days(p_date, it.date_str) <= 3)
+                ]
+                matched_lotto = None
+                for it_l in cand_lottos:
+                    if orig_mult_str and orig_mult_str in str(it_l.selection or ""):
+                        matched_lotto = it_l
+                        break
+                if matched_lotto is None and leg_cnt_val > 0:
+                    same_cnt = [it_l for it_l in cand_lottos if len(it_l.combo_legs or []) == leg_cnt_val]
+                    if len(same_cnt) == 1:
+                        matched_lotto = same_cnt[0]
+                if matched_lotto is None and p_date:
+                    same_d_l = [it_l for it_l in cand_lottos if it_l.date_str == p_date and not orig_mult_str]
+                    if len(same_d_l) == 1:
+                        matched_lotto = same_d_l[0]
+                if matched_lotto is None:
+                    return "UNMATCHED_KEEP", f"lotto_closed_keep_{p_mid}", None
+                return "LOTTO_CLOSED", f"{matched_lotto.date_str}:{matched_lotto.bet_key}", matched_lotto
 
-        # Safe Combo Cards
+        # 2. Safe Combo Cards
         if "SAFE COMBO" in up or "2-LEG" in up or "3-LEG" in up or "DAILY COMBO" in up:
-            combos = [
+            all_combos = [
                 it for it in all_items.values()
-                if it.is_combo and not (it.is_lotto_combo or it.market_type == "lotto_parlay") and cls._dates_close(it.date_str, p_date, 2)
+                if it.is_combo and not (it.is_lotto_combo or it.market_type == "lotto_parlay")
             ]
-            best_c = None
-            best_hits = -1
-            for c_it in combos:
-                hits = sum(1 for lg in (c_it.combo_legs or []) if normalize_team_str(lg.get("home", "")) in normalize_team_str(txt))
-                if hits > best_hits:
-                    best_hits = hits
-                    best_c = c_it
-            g_key = f"{best_c.date_str}:{best_c.bet_key}" if best_c else f"combo_{p_date}"
-            return ("COMBO_CLOSED" if is_closed_header else "COMBO_OPEN"), g_key, best_c
+            norm_t = normalize_team_str(txt)
+            if not is_closed_header:
+                exact_day_combos = [it for it in all_combos if (not p_date or it.date_str == p_date)]
+                best_c = None
+                best_hits = 0
+                for c_it in exact_day_combos:
+                    hits = sum(1 for lg in (c_it.combo_legs or []) if normalize_team_str(lg.get("home", "")) in norm_t or normalize_team_str(lg.get("away", "")) in norm_t)
+                    if hits > best_hits:
+                        best_hits = hits
+                        best_c = c_it
+                if best_c is None and len(exact_day_combos) == 1:
+                    best_c = exact_day_combos[0]
+                g_key = f"{best_c.date_str}:{best_c.bet_key}" if best_c else f"combo_open_{p_mid}"
+                return "COMBO_OPEN", g_key, best_c
+            else:
+                cand_combos = [
+                    it for it in all_combos
+                    if (not p_date or 0 <= cls._date_diff_days(p_date, it.date_str) <= 3)
+                ]
+                best_c = None
+                best_hits = 0
+                for c_it in cand_combos:
+                    hits = sum(1 for lg in (c_it.combo_legs or []) if normalize_team_str(lg.get("home", "")) in norm_t or normalize_team_str(lg.get("away", "")) in norm_t)
+                    if hits > best_hits:
+                        best_hits = hits
+                        best_c = c_it
+                if best_c is None:
+                    return "UNMATCHED_KEEP", f"combo_closed_keep_{p_mid}", None
+                return "COMBO_CLOSED", f"{best_c.date_str}:{best_c.bet_key}", best_c
 
-        # Single Bet Open or Closed Cards
+        # 3. Single Bet Open or Closed Cards
         norm_txt = normalize_team_str(txt)
         best_single: Optional[LedgerBetItem] = None
-        for it in all_items.values():
-            if it.is_combo or it.is_lotto_combo:
-                continue
-            if not cls._dates_close(it.date_str, p_date, 3):
-                continue
+        single_cands = [
+            it for it in all_items.values()
+            if not it.is_combo and not it.is_lotto_combo
+            and (cls._dates_close(it.date_str, p_date, 1) if not is_closed_header else (-1 <= cls._date_diff_days(p_date, it.date_str) <= 3))
+        ]
+        single_cands.sort(key=lambda x: abs(cls._date_diff_days(p_date, x.date_str)) if p_date else 0)
+        for it in single_cands:
             nh = normalize_team_str(it.team_home)
             na = normalize_team_str(it.team_away)
             if nh and na and (nh in norm_txt and na in norm_txt):
@@ -10222,19 +10395,16 @@ class ChannelHistoryCleaner:
             g_key = f"{best_single.date_str}:{best_single.bet_key}"
             return ("SINGLE_CLOSED" if is_closed_header else "SINGLE_OPEN"), g_key, best_single
 
-        # v41.3 ORPHAN / HISTORICAL ROGUE RESULT GUARD:
-        # If a post has a closed result header (`SINGLE BET WON/LOST/PUSH`, `OPTIONAL 2-LEG`, `OPTIONAL $5 LOTTO`)
-        # on a recent date (`>= 2026-11-26`) and matches ZERO ledger item within ±3 days of `p_date`
-        # (e.g. a Nov 15 `Granada CF vs UD Las Palmas` result accidentally posted on Nov 27!), classify it as clutter to delete!
+        # v41.3 ORPHAN / HISTORICAL ROGUE RESULT GUARD (e.g. Nov 15 Granada result posted on Nov 27 with zero recent ledger match):
         if is_closed_header and (not p_date or p_date >= "2026-11-26") and any(
-            h_kw in first_line for h_kw in ("SINGLE BET WON", "SINGLE BET LOST", "SINGLE BET PUSH", "SINGLE BET REFUNDED", "MATCH CANCELED", "OPTIONAL 2-LEG", "OPTIONAL $5 LOTTO")
+            h_kw in first_line for h_kw in ("SINGLE BET WON", "SINGLE BET LOST", "SINGLE BET PUSH", "SINGLE BET REFUNDED", "MATCH CANCELED")
         ):
-            return "PRE_RESET_OR_CLUTTER", f"orphan_result_{post['msg_id']}", None
+            return "PRE_RESET_OR_CLUTTER", f"orphan_result_{p_mid}", None
 
         if any(w in up for w in ["BOT STARTED", "SYSTEM UPDATE", "TEST MESSAGE", "TESTING", "CLEANING CHANNEL"]):
-            return "PRE_RESET_OR_CLUTTER", f"sys_{post['msg_id']}", None
+            return "PRE_RESET_OR_CLUTTER", f"sys_{p_mid}", None
 
-        return "UNMATCHED_KEEP", f"unmatched_{post['msg_id']}", None
+        return "UNMATCHED_KEEP", f"unmatched_{p_mid}", None
 
 
 class LiveChannelAdminEditor:
@@ -12333,7 +12503,9 @@ class TelegramBotClient:
             }
         ok, body, desc = self._call_telegram_json("sendMessage", payload_data, timeout=10)
         if ok:
+            self._last_send_error = ""
             return int(body.get("result", {}).get("message_id") or 1)
+        self._last_send_error = str(desc or "")
         logger.error("Failed to send Telegram message to %s: %s", chat_id, desc)
         return None
 
@@ -12426,10 +12598,15 @@ class TelegramBotClient:
         4. Posts or updates the Pinned Channel Guide at the top of `@Footybett`.
         """
         with self.channel_publish_lock:
+            try:
+                ChannelHistoryCleaner.reconcile_recent_channel_posts_into_ledger(days_back=4, force=True)
+            except Exception:
+                pass
             LiveSportsbookAndStatsAPI.grade_ledger_items()
             all_items = DailyLedgerManager.load_all_history_items()
             active_d_now = DailyLedgerManager.get_active_date_str()
             yesterday_d_now = DailyLedgerManager.get_yesterday_str()
+            two_days_ago_clean = shift_date_str(active_d_now, -2)
             # Purge any historical (`< active_d_now`) phantom Lotto/Combo that was never actually published to `@Footybett`!
             for fk_ph in list(all_items.keys()):
                 it_ph = all_items[fk_ph]
@@ -12768,22 +12945,22 @@ class TelegramBotClient:
                     rmid > 1
                     and (
                         cmid <= 1
-                        or (it_direct.date_str < yesterday_d_now and rmid >= min_today_mid)
+                        or (it_direct.date_str < two_days_ago_clean and rmid >= min_today_mid)
                     )
                 )
                 if is_rogue_orphan_result:
                     to_delete_ids.append(rmid)
                     queued_mids.add(rmid)
                     it_direct.result_message_id = None
-                    if it_direct.date_str < active_d_now:
+                    if it_direct.date_str < two_days_ago_clean or cmid <= 1:
                         it_direct.published_result_to_channel = True
                         DailyLedgerManager.mark_locked_in_channel(f"result:{fk_direct}")
                         if cmid <= 1:
                             it_direct.published_to_channel = False
                     continue
 
-                # Permanently lock all historical (`< active_d_now`) settled items so they NEVER fire a new post!
-                if it_direct.date_str < active_d_now and it_direct.settlement in ["WON ✅", "LOST ❌", "PUSH ➖"]:
+                # Permanently lock ONLY older historical (`< two_days_ago_clean`) settled items; recent 3-day items MUST have `rmid > 1`!
+                if it_direct.date_str < two_days_ago_clean and it_direct.settlement in ["WON ✅", "LOST ❌", "PUSH ➖"]:
                     it_direct.published_result_to_channel = True
                     DailyLedgerManager.mark_locked_in_channel(f"result:{fk_direct}")
 
@@ -13026,8 +13203,10 @@ class TelegramBotClient:
                                 DailyLedgerManager.mark_locked_in_channel(result_lock_key)
                                 updated = True
                         else:
-                            # 4. `require_valid_reply=True` (`allow_sending_without_reply=False`): Telegram's own server
-                            #    rejects sending if `parent_open_mid` does not exist on `@Footybett`!
+                            # 4. `require_valid_reply=True` (`allow_sending_without_reply=False`): replies directly to `parent_open_mid`.
+                            #    If `parent_open_mid > 1` on a recent 3-day bet was accidentally deleted on Telegram (`message to be replied not found`),
+                            #    automatically restore the Open Card first and reply directly to it so zero bets or results ever vanish!
+                            self._last_send_error = ""
                             res_mid = self.send_message(
                                 PUBLISH_CHANNEL_ID,
                                 close_card,
@@ -13035,6 +13214,23 @@ class TelegramBotClient:
                                 reply_to_message_id=parent_open_mid,
                                 require_valid_reply=True
                             )
+                            err_low = str(getattr(self, "_last_send_error", "") or "").lower()
+                            if (res_mid is None) and ("replied" in err_low and "not found" in err_low) and item.date_str >= two_days_ago_d:
+                                restored_open_mid = self.send_message(
+                                    PUBLISH_CHANNEL_ID,
+                                    BetSlipCardFormatter.format_open_bet_card(item),
+                                    remove_kb=False
+                                )
+                                if restored_open_mid and restored_open_mid > 1:
+                                    item.channel_message_id = restored_open_mid
+                                    time.sleep(0.6)
+                                    res_mid = self.send_message(
+                                        PUBLISH_CHANNEL_ID,
+                                        close_card,
+                                        remove_kb=False,
+                                        reply_to_message_id=restored_open_mid,
+                                        require_valid_reply=True
+                                    )
                             if res_mid and res_mid > 1:
                                 item.published_to_channel = True
                                 item.published_result_to_channel = True
@@ -13106,7 +13302,7 @@ class TelegramBotClient:
             return []
 
     def background_worker_loop(self):
-        logger.info("Footybett v50.0 Full Portfolio + 24h Midnight Push-Refund + 3-Day Result Sync Worker started...")
+        logger.info("Footybett v50.1 Full Portfolio + 24h Midnight Push-Refund + 3-Day Result Sync Worker started...")
         time.sleep(3)
         if not DailyLedgerManager.is_locked_in_channel("clean_bottom_kb_v44_done"):
             try:
@@ -13159,7 +13355,7 @@ class TelegramBotClient:
         watcher_thread = threading.Thread(target=self.background_worker_loop, daemon=True)
         watcher_thread.start()
 
-        logger.info("Bot listener running (v50.0 24h Postponed Push-Refund + Full Combo/Lotto Result Sync)...")
+        logger.info("Bot listener running (v50.1 24h Postponed + Yesterday AET & Lock Self-Heal Push-Refund + Full Combo/Lotto Result Sync)...")
         offset = None
 
         while True:
