@@ -1895,8 +1895,26 @@ class BCGameDirectLinkResolver:
             return BCGAME_LEAGUE_BOARD_URLS["ger.2"]
         if "liga mx" in raw or "mexico" in raw:
             return BCGAME_LEAGUE_BOARD_URLS["mex.1"]
-        if "scotland" in raw or "scottish premiership" in raw:
+        if "scottish championship" in raw or raw == "sco.2":
+            return BCGAME_LEAGUE_BOARD_URLS["sco.2"]
+        if "scotland" in raw or "premiership" in raw:
             return BCGAME_LEAGUE_BOARD_URLS["sco.1"]
+        if "league one" in raw:
+            return BCGAME_LEAGUE_BOARD_URLS["eng.3"]
+        if "league two" in raw:
+            return BCGAME_LEAGUE_BOARD_URLS["eng.4"]
+        if "copa del rey" in raw:
+            return BCGAME_LEAGUE_BOARD_URLS["esp.copa_del_rey"]
+        if "dfb-pokal" in raw or "dfb pokal" in raw or "dfb-cup" in raw:
+            return BCGAME_LEAGUE_BOARD_URLS["ger.dfb_pokal"]
+        if "coppa italia" in raw:
+            return BCGAME_LEAGUE_BOARD_URLS["ita.coppa_italia"]
+        if "fa cup" in raw:
+            return BCGAME_LEAGUE_BOARD_URLS["eng.fa"]
+        if "efl cup" in raw or "carabao" in raw or "league cup" in raw:
+            return BCGAME_LEAGUE_BOARD_URLS["eng.league_cup"]
+        if "coupe de france" in raw:
+            return BCGAME_LEAGUE_BOARD_URLS["fra.coupe_de_france"]
         return BCGAME_SOCCER_HUB_URL
 
     @classmethod
@@ -2453,12 +2471,8 @@ class DailyLedgerManager:
                 full_key = f"{item.date_str}:{item.bet_key}"
                 if cls.is_locked_in_channel(f"pick:{full_key}") or cls.is_locked_in_channel(f"pick_v26:{full_key}"):
                     item.published_to_channel = True
-                two_d_ago_load = shift_date_str(cls.get_active_date_str(), -2)
                 if item.settlement != "PENDING" and cls.is_locked_in_channel(f"result:{full_key}"):
-                    if item.date_str < two_d_ago_load or int(getattr(item, "result_message_id", 0) or 0) > 1:
-                        item.published_result_to_channel = True
-                    else:
-                        item.published_result_to_channel = False
+                    item.published_result_to_channel = True
                 items[full_key] = item
             except Exception:
                 needs_save = True
@@ -3005,10 +3019,6 @@ class LiveSportsbookAndStatsAPI:
         rank_idx: int,
         now_utc: datetime.datetime
     ) -> Optional[Dict[str, Any]]:
-        raw_ev_dump = json.dumps(ev).lower()
-        if any(b in raw_ev_dump for b in BANNED_RAW_JSON_TERMS):
-            return None
-
         ev_id = str(ev.get("id", ""))
         comps = ev.get("competitions", [])
         if not comps:
@@ -3016,6 +3026,28 @@ class LiveSportsbookAndStatsAPI:
         comp = comps[0]
         competitors = comp.get("competitors", [])
         if len(competitors) < 2:
+            return None
+
+        # Check ONLY league, season, event title, and team names (NEVER post-match video copyright `"All Rights Reserved"` or asset hashes!)
+        meta_parts = [
+            str(default_league_title or ""),
+            str(default_slug or ""),
+            str(ev.get("name") or ""),
+            str(ev.get("shortName") or ""),
+            str((ev.get("season") or {}).get("slug") or "") if isinstance(ev.get("season"), dict) else "",
+            str((ev.get("league") or {}).get("name") or "") if isinstance(ev.get("league"), dict) else "",
+            str((ev.get("league") or {}).get("slug") or "") if isinstance(ev.get("league"), dict) else "",
+        ]
+        for c_m in competitors:
+            t_m = c_m.get("team") or {}
+            meta_parts.append(str(t_m.get("displayName") or ""))
+            meta_parts.append(str(t_m.get("name") or ""))
+            meta_parts.append(str(t_m.get("shortDisplayName") or ""))
+        clean_meta_low = " ".join(meta_parts).lower()
+        WORD_BOUNDARY_BANNED = {"u17", "u18", "u19", "u20", "u21", "u23", "youth", "reserve", "srl", "cyber", "esports", "simulated"}
+        if re.search(r"\b(?:u17|u18|u19|u20|u21|u23|youth|reserves?|srl|cyber|esports|simulated)\b", clean_meta_low):
+            return None
+        if any(b in clean_meta_low for b in BANNED_RAW_JSON_TERMS if b not in WORD_BOUNDARY_BANNED):
             return None
 
         home_c = next((c for c in competitors if c.get("homeAway") == "home"), competitors[0])
@@ -9934,6 +9966,9 @@ class ChannelHistoryCleaner:
             txt = str(p.get("text") or "").strip()
             if not txt or p_mid <= 1 or (p_date and p_date < cutoff_d):
                 continue
+            # NEVER treat a Reply message as an Open Bet in Pass A!
+            if int(p.get("reply_to_msg_id") or 0) > 0:
+                continue
             up = txt.upper()
             first_ln = up.splitlines()[0] if up.splitlines() else up
 
@@ -9960,7 +9995,7 @@ class ChannelHistoryCleaner:
                                 matched_it = it_ex
                                 break
                 if matched_it is not None:
-                    if int(getattr(matched_it, "channel_message_id", 0) or 0) != p_mid or not matched_it.published_to_channel:
+                    if int(getattr(matched_it, "channel_message_id", 0) or 0) <= 1 or not matched_it.published_to_channel:
                         matched_it.channel_message_id = p_mid
                         matched_it.published_to_channel = True
                         DailyLedgerManager.mark_locked_in_channel(f"pick:{matched_it.date_str}:{matched_it.bet_key}")
@@ -10023,7 +10058,7 @@ class ChannelHistoryCleaner:
                         existing_cl = it_ex
                         break
                 if existing_cl is not None:
-                    if int(getattr(existing_cl, "channel_message_id", 0) or 0) != p_mid or not existing_cl.published_to_channel:
+                    if int(getattr(existing_cl, "channel_message_id", 0) or 0) <= 1 or not existing_cl.published_to_channel:
                         existing_cl.channel_message_id = p_mid
                         existing_cl.published_to_channel = True
                         DailyLedgerManager.mark_locked_in_channel(f"pick:{existing_cl.date_str}:{existing_cl.bet_key}")
@@ -10126,21 +10161,7 @@ class ChannelHistoryCleaner:
                     DailyLedgerManager.mark_locked_in_channel(f"result:{fk_m}")
                     changed += 1
 
-        # Self-heal false/hijacked result locks for recent 3-day items when scraped window covers `two_days_ago_d`
-        if earliest_post_date <= yesterday_d:
-            for fk_chk, it_chk in all_items.items():
-                if it_chk.date_str >= max(two_days_ago_d, earliest_post_date) and fk_chk not in actual_closed_by_fk:
-                    if it_chk.published_result_to_channel or int(getattr(it_chk, "result_message_id", 0) or 0) > 1 or DailyLedgerManager.is_locked_in_channel(f"result:{fk_chk}"):
-                        it_chk.published_result_to_channel = False
-                        it_chk.result_message_id = None
-                        DailyLedgerManager.unlock_in_channel(f"result:{fk_chk}")
-                        changed += 1
-            for d_eod_chk in (two_days_ago_d, yesterday_d):
-                if d_eod_chk >= earliest_post_date and d_eod_chk not in actual_eod_by_date:
-                    if d_eod_chk in eod_map or DailyLedgerManager.is_locked_in_channel(f"eod_recap_v31:{d_eod_chk}"):
-                        eod_map.pop(d_eod_chk, None)
-                        DailyLedgerManager.unlock_in_channel(f"eod_recap_v31:{d_eod_chk}")
-                        eod_changed = True
+        # Never unlock result locks inside repeating reconciliation — prevents CDN-lag duplicate loops!
 
         if eod_changed:
             save_json_dict(EOD_MESSAGE_IDS_FILE, eod_map)
@@ -10168,7 +10189,24 @@ class ChannelHistoryCleaner:
         for m in pattern.finditer(raw_html):
             msg_id = int(m.group(1))
             block = m.group(2)
-            m_txt = re.search(r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', block, re.DOTALL)
+            # 1. Extract reply target ID (if this post is a reply) and STRIP the quoted `<a class="tgme_widget_message_reply">...</a>`
+            #    so we NEVER mistake the quoted `> 🟢 SINGLE BET` preview for the actual message body!
+            m_rep = re.search(
+                r'<a[^>]*class="[^"]*tgme_widget_message_reply[^"]*"[^>]*href="[^"]*/(\d+)"',
+                block,
+                re.DOTALL | re.IGNORECASE,
+            )
+            reply_to_id = int(m_rep.group(1)) if m_rep else 0
+            block_no_reply = re.sub(
+                r'<a[^>]*class="[^"]*tgme_widget_message_reply[^"]*"[^>]*>.*?</a>',
+                "",
+                block,
+                flags=re.DOTALL | re.IGNORECASE,
+            )
+            m_txt = (
+                re.search(r'<div class="[^"]*js-message_text[^"]*"[^>]*>(.*?)</div>', block_no_reply, re.DOTALL | re.IGNORECASE)
+                or re.search(r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', block_no_reply, re.DOTALL | re.IGNORECASE)
+            )
             raw_t = m_txt.group(1) if m_txt else ""
             bc_urls = re.findall(r'href="(https://bc\.game/[^"]+)"', raw_t, flags=re.IGNORECASE)
             raw_t = re.sub(r"<br\s*/?>", "\n", raw_t, flags=re.IGNORECASE)
@@ -10179,6 +10217,7 @@ class ChannelHistoryCleaner:
             date_str = dt_iso[:10] if len(dt_iso) >= 10 else ""
             posts.append({
                 "msg_id": msg_id,
+                "reply_to_msg_id": reply_to_id,
                 "date_str": date_str,
                 "dt_iso": dt_iso,
                 "text": clean_t,
@@ -12335,7 +12374,7 @@ class TelegramBotClient:
     def __init__(self, bot_token: str):
         self.bot_token = bot_token.strip()
         self.base_url = f"https://api.telegram.org/bot{self.bot_token}"
-        self.channel_publish_lock = threading.Lock()
+        self.channel_publish_lock = threading.RLock()
         self._admin_cache: Dict[int, Tuple[bool, float]] = {}
         self._photo_batch_lock = threading.Lock()
         self._pending_photo_batches: Dict[int, Dict[str, Any]] = {}
@@ -13071,7 +13110,131 @@ class TelegramBotClient:
             logger.info("Channel cleanup summary: scanned=%d deleted=%d edited=%d", len(posts), deleted_cnt, edited_cnt)
             return report
 
+    def run_one_time_v50_2_spam_cleanup_and_dec2_unlock(self) -> None:
+        """
+        v50.2 One-Time Emergency Repair (runs strictly ONCE on startup):
+        1. Scans `@Footybett` using the fixed reply-stripping HTML parser and DELETES all duplicate Closed Result Replies
+           (such as the 5:22 / 5:25 / 5:28 Dec 1 spam duplicates), keeping ONLY the very first Closed Result Reply per bet!
+        2. Restores true Open Bet `channel_message_id`s on `2026-12-01` & `2026-12-02` items and purges any fake `2026-12-03`
+           ghost entries created from quoted Dec 1 reply headers so today's Thursday `2026-12-03` slate generates cleanly!
+        3. Locks all `2026-12-01` settled items permanently (`published_result_to_channel = True`), and unlocks ONLY
+           `2026-12-02` items that do NOT yet have a Closed Result Card on `@Footybett` so Dec 2 results + EOD Recap post once!
+        """
+        if DailyLedgerManager.is_locked_in_channel("v50_2_spam_cleanup_and_dec2_unlock_done"):
+            return
+        with self.channel_publish_lock:
+            pre_items = DailyLedgerManager.load_all_history_items()
+            pre_saved_rmids = {fk: int(getattr(it, "result_message_id", 0) or 0) for fk, it in pre_items.items()}
+            try:
+                ChannelHistoryCleaner.reconcile_recent_channel_posts_into_ledger(days_back=4, force=True)
+            except Exception:
+                pass
+            posts = ChannelHistoryCleaner.fetch_all_channel_posts(PUBLISH_CHANNEL_ID, max_pages=6)
+            all_items = DailyLedgerManager.load_all_history_items()
+            eod_map = load_json_dict(EOD_MESSAGE_IDS_FILE)
+
+            # A. Remove any fake `2026-12-03` ghost items whose team names are actually Dec 1 matches (`Barnsley`, `Greenock Morton`, `Newport`, `York`)
+            dec1_teams = {
+                f"{normalize_team_str(it.team_home)}_{normalize_team_str(it.team_away)}"
+                for it in all_items.values()
+                if it.date_str == "2026-12-01" and not it.is_combo
+            }
+            dec1_teams.update({
+                f"{normalize_team_str('Barnsley')}_{normalize_team_str('Wycombe')}",
+                f"{normalize_team_str('Greenock Morton')}_{normalize_team_str('Ayr United')}",
+                f"{normalize_team_str('Newport County')}_{normalize_team_str('Walsall')}",
+                f"{normalize_team_str('York City')}_{normalize_team_str('Shrewsbury Town')}",
+            })
+            removed_ghosts = 0
+            for fk_g in list(all_items.keys()):
+                it_g = all_items[fk_g]
+                if it_g.date_str == "2026-12-03":
+                    pair_g = f"{normalize_team_str(it_g.team_home)}_{normalize_team_str(it_g.team_away)}"
+                    if pair_g in dec1_teams or "Recovered from live @Footybett" in str(it_g.rationale or ""):
+                        all_items.pop(fk_g, None)
+                        DailyLedgerManager.unlock_in_channel(f"pick:{fk_g}")
+                        DailyLedgerManager.unlock_in_channel(f"result:{fk_g}")
+                        removed_ghosts += 1
+            if removed_ghosts > 0:
+                has_real_dec3 = any(it.date_str == "2026-12-03" and not it.is_combo for it in all_items.values())
+                if not has_real_dec3:
+                    DailyLedgerManager.unlock_in_channel("daily_batch_locked_v26:2026-12-03")
+                    DailyLedgerManager.unlock_in_channel("daily_lotto_locked_v32:2026-12-03")
+
+            # B. Bind exact non-reply Open Bet `channel_message_id`s first, then deduplicate Closed Result Replies!
+            if posts:
+                for p in sorted(posts, key=lambda x: int(x.get("msg_id") or 0)):
+                    if int(p.get("reply_to_msg_id") or 0) > 0:
+                        continue
+                    cat_o, gk_o, m_it_o = ChannelHistoryCleaner.classify_post(p, all_items)
+                    if cat_o in ("SINGLE_OPEN", "COMBO_OPEN", "LOTTO_OPEN") and m_it_o is not None:
+                        m_it_o.channel_message_id = int(p["msg_id"])
+                        m_it_o.published_to_channel = True
+
+                closed_groups: Dict[str, List[Dict[str, Any]]] = {}
+                actual_closed_fks: Set[str] = set()
+                actual_eod_dates: Set[str] = set()
+                for p in sorted(posts, key=lambda x: int(x.get("msg_id") or 0)):
+                    cat_c, gk_c, m_it_c = ChannelHistoryCleaner.classify_post(p, all_items)
+                    if cat_c == "EOD_RECAP" and gk_c:
+                        actual_eod_dates.add(gk_c)
+                        eod_map[gk_c] = int(p["msg_id"])
+                    elif cat_c in ("SINGLE_CLOSED", "COMBO_CLOSED", "LOTTO_CLOSED"):
+                        # Group by matched ledger item key first, else by `(cat_c, reply_to_msg_id or text_signature)`
+                        if m_it_c is not None:
+                            fk_grp = f"{m_it_c.date_str}:{m_it_c.bet_key}"
+                            actual_closed_fks.add(fk_grp)
+                        else:
+                            rep_t = int(p.get("reply_to_msg_id") or 0)
+                            sig = f"rep_{rep_t}" if rep_t > 0 else hashlib.md5(p.get("text", "")[:80].encode("utf-8")).hexdigest()[:10]
+                            fk_grp = f"{cat_c}:{sig}"
+                        closed_groups.setdefault(fk_grp, []).append(p)
+
+                deleted_spam = 0
+                for fk_grp, grp_posts in closed_groups.items():
+                    grp_posts.sort(key=lambda x: int(x["msg_id"]))
+                    keep_first = grp_posts[0]
+                    if fk_grp in all_items:
+                        all_items[fk_grp].result_message_id = int(keep_first["msg_id"])
+                        all_items[fk_grp].published_result_to_channel = True
+                        DailyLedgerManager.mark_locked_in_channel(f"result:{fk_grp}")
+                    seen_grp_mids = {int(x["msg_id"]) for x in grp_posts}
+                    dup_mids = [int(x["msg_id"]) for x in grp_posts[1:]]
+                    pre_rm = pre_saved_rmids.get(fk_grp, 0)
+                    if pre_rm > int(keep_first["msg_id"]) and pre_rm not in seen_grp_mids:
+                        dup_mids.append(pre_rm)
+                    for dm_id in dup_mids:
+                        ok_d, _ = self.delete_message(PUBLISH_CHANNEL_ID, dm_id)
+                        if ok_d:
+                            deleted_spam += 1
+                        time.sleep(0.3)
+                if deleted_spam > 0:
+                    logger.info("v50.2 deleted %d duplicate result reply message(s) from @Footybett", deleted_spam)
+
+                # Permanently lock ALL `<= 2026-12-01` items so Dec 1 NEVER posts again!
+                for fk_all, it_all in all_items.items():
+                    if it_all.date_str <= "2026-12-01" and it_all.settlement in ["WON ✅", "LOST ❌", "PUSH ➖"]:
+                        it_all.published_result_to_channel = True
+                        DailyLedgerManager.mark_locked_in_channel(f"result:{fk_all}")
+                    elif it_all.date_str == "2026-12-02" and fk_all not in actual_closed_fks:
+                        # Unlock unposted Dec 2 items ONCE so they grade & post cleanly!
+                        it_all.published_result_to_channel = False
+                        it_all.result_message_id = None
+                        DailyLedgerManager.unlock_in_channel(f"result:{fk_all}")
+
+                if "2026-12-02" not in actual_eod_dates:
+                    eod_map.pop("2026-12-02", None)
+                    DailyLedgerManager.unlock_in_channel("eod_recap_v31:2026-12-02")
+
+            DailyLedgerManager.save_all_items(all_items)
+            save_json_dict(EOD_MESSAGE_IDS_FILE, eod_map)
+            DailyLedgerManager.mark_locked_in_channel("v50_2_spam_cleanup_and_dec2_unlock_done")
+
     def sync_and_publish_to_footybett(self) -> int:
+        try:
+            self.run_one_time_v50_2_spam_cleanup_and_dec2_unlock()
+        except Exception as v502_e:
+            logger.warning("v50.2 one-time check warning: %s", v502_e)
         with self.channel_publish_lock:
             try:
                 ChannelHistoryCleaner.reconcile_recent_channel_posts_into_ledger(days_back=3)
@@ -13302,7 +13465,7 @@ class TelegramBotClient:
             return []
 
     def background_worker_loop(self):
-        logger.info("Footybett v50.1 Full Portfolio + 24h Midnight Push-Refund + 3-Day Result Sync Worker started...")
+        logger.info("Footybett v50.2 Full Portfolio + Spam Cleanup + ESPN Reserved Fix + 24h Midnight Push-Refund + 3-Day Result Sync Worker started...")
         time.sleep(3)
         if not DailyLedgerManager.is_locked_in_channel("clean_bottom_kb_v44_done"):
             try:
@@ -13322,6 +13485,10 @@ class TelegramBotClient:
                 self.clean_and_upgrade_channel_history(auto_startup=True)
             except Exception as ce:
                 logger.error("Auto channel cleanup error: %s", ce)
+        try:
+            self.run_one_time_v50_2_spam_cleanup_and_dec2_unlock()
+        except Exception as v502_err:
+            logger.error("v50.2 one-time cleanup error: %s", v502_err)
         while True:
             try:
                 self.sync_and_publish_to_footybett()
@@ -13355,7 +13522,7 @@ class TelegramBotClient:
         watcher_thread = threading.Thread(target=self.background_worker_loop, daemon=True)
         watcher_thread.start()
 
-        logger.info("Bot listener running (v50.1 24h Postponed + Yesterday AET & Lock Self-Heal Push-Refund + Full Combo/Lotto Result Sync)...")
+        logger.info("Bot listener running (v50.2 Zero-Spam Reply Parser + Dec 2 Full Settlement Push-Refund + Full Combo/Lotto Result Sync)...")
         offset = None
 
         while True:
