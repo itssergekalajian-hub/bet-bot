@@ -2115,6 +2115,14 @@ def _urlopen_is_mocked() -> bool:
     return "mock" in mod.lower() or hasattr(urllib.request.urlopen, "assert_called")
 
 
+def _espn_failover_url(url: str) -> Optional[str]:
+    if "://site.web.api.espn.com/" in url:
+        return url.replace("://site.web.api.espn.com/", "://site.api.espn.com/", 1)
+    if "://site.api.espn.com/" in url:
+        return url.replace("://site.api.espn.com/", "://site.web.api.espn.com/", 1)
+    return None
+
+
 def _http_request_bytes(
     url: str,
     headers: Optional[Dict[str, str]] = None,
@@ -2130,15 +2138,34 @@ def _http_request_bytes(
                 if data is not None
                 else sess.get(url, headers=hdrs, timeout=timeout)
             )
+            if resp.status_code in (403, 429, 500, 502, 503, 504):
+                alt_url = _espn_failover_url(url)
+                if alt_url:
+                    resp_alt = (
+                        sess.post(alt_url, data=data, headers=hdrs, timeout=timeout)
+                        if data is not None
+                        else sess.get(alt_url, headers=hdrs, timeout=timeout)
+                    )
+                    if resp_alt.status_code < 400:
+                        return resp_alt.content
             if resp.status_code >= 400:
                 import io
                 raise urllib.error.HTTPError(
                     url, resp.status_code, resp.reason or "HTTP Error", resp.headers, io.BytesIO(resp.content)
                 )
             return resp.content
-    req = urllib.request.Request(url, data=data, headers=hdrs)
-    with urllib.request.urlopen(req, timeout=timeout) as resp_u:
-        return resp_u.read()
+    try:
+        req = urllib.request.Request(url, data=data, headers=hdrs)
+        with urllib.request.urlopen(req, timeout=timeout) as resp_u:
+            return resp_u.read()
+    except urllib.error.HTTPError as e_http:
+        if e_http.code in (403, 429, 500, 502, 503, 504):
+            alt_url = _espn_failover_url(url)
+            if alt_url:
+                req_alt = urllib.request.Request(alt_url, data=data, headers=hdrs)
+                with urllib.request.urlopen(req_alt, timeout=timeout) as resp_alt_u:
+                    return resp_alt_u.read()
+        raise
 
 
 def load_json_set(filepath: str, default: Optional[List[Any]] = None) -> Set[Any]:
@@ -2945,8 +2972,8 @@ class ChannelBuzzRadar:
 
 class LiveSportsbookAndStatsAPI:
     BASE_URL = "https://v3.football.api-sports.io"
-    ESPN_LEAGUE_SCOREBOARD_TEMPLATE = "https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard"
-    ESPN_SUMMARY_URL = "https://site.api.espn.com/apis/site/v2/sports/soccer/all/summary"
+    ESPN_LEAGUE_SCOREBOARD_TEMPLATE = "https://site.web.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard"
+    ESPN_SUMMARY_URL = "https://site.web.api.espn.com/apis/site/v2/sports/soccer/all/summary"
 
     @staticmethod
     def _american_to_decimal(am_str: Any) -> Optional[float]:
@@ -3227,7 +3254,7 @@ class LiveSportsbookAndStatsAPI:
 
         # First hit ESPN's global all-soccer scoreboard (`limit=300`) so every Cup / Scottish / European game is captured in 1 fast call!
         try:
-            glob_sb_url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={espn_date}&limit=300&region=us&lang=en"
+            glob_sb_url = f"https://site.web.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={espn_date}&limit=300&region=us&lang=en"
             raw_glob = _http_request_bytes(glob_sb_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
             glob_data = json.loads(raw_glob.decode("utf-8"))
             for ev_g in glob_data.get("events", []):
@@ -3600,7 +3627,7 @@ class LiveSportsbookAndStatsAPI:
         if not ev_id or not ev_id.isdigit():
             return None
         try:
-            url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/summary?event={ev_id}"
+            url = f"https://site.web.api.espn.com/apis/site/v2/sports/soccer/all/summary?event={ev_id}"
             raw = _http_request_bytes(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
             data = json.loads(raw.decode("utf-8"))
             hdr = data.get("header") or {}
@@ -11490,9 +11517,9 @@ class PersonalStrategyBacktestAuditor:
         seen_ids: Set[str] = set()
         now_utc = datetime.datetime.now(datetime.timezone.utc)
 
-        urls = [f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={espn_d}&limit=300"]
+        urls = [f"https://site.web.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={espn_d}&limit=300"]
         for slug, _ in BCGAME_VERIFIED_MENS_LEAGUES:
-            urls.append(f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?dates={espn_d}&limit=100")
+            urls.append(f"https://site.web.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard?dates={espn_d}&limit=100")
 
         for idx_u, u in enumerate(urls):
             try:
@@ -11522,7 +11549,7 @@ class PersonalStrategyBacktestAuditor:
         out: Dict[str, Any] = {"corners": None, "closing_odds": {}}
         if not event_id:
             return out
-        url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/summary?event={event_id}"
+        url = f"https://site.web.api.espn.com/apis/site/v2/sports/soccer/all/summary?event={event_id}"
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
             with urllib.request.urlopen(req, timeout=5) as resp:
@@ -13465,7 +13492,7 @@ class TelegramBotClient:
             return []
 
     def background_worker_loop(self):
-        logger.info("Footybett v50.2 Full Portfolio + Spam Cleanup + ESPN Reserved Fix + 24h Midnight Push-Refund + 3-Day Result Sync Worker started...")
+        logger.info("Footybett v50.3 Full Portfolio + ESPN Web API Failover + Zero-Spam + 24h Midnight Push-Refund + 3-Day Result Sync Worker started...")
         time.sleep(3)
         if not DailyLedgerManager.is_locked_in_channel("clean_bottom_kb_v44_done"):
             try:
@@ -13522,7 +13549,7 @@ class TelegramBotClient:
         watcher_thread = threading.Thread(target=self.background_worker_loop, daemon=True)
         watcher_thread.start()
 
-        logger.info("Bot listener running (v50.2 Zero-Spam Reply Parser + Dec 2 Full Settlement Push-Refund + Full Combo/Lotto Result Sync)...")
+        logger.info("Bot listener running (v50.3 ESPN Web API Primary + Zero-Spam Reply Parser + 24h Push-Refund + Full Combo/Lotto Result Sync)...")
         offset = None
 
         while True:
