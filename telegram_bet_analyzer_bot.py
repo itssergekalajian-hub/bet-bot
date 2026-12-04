@@ -189,11 +189,6 @@ BCGAME_VERIFIED_MENS_LEAGUES: List[Tuple[str, str]] = [
     ("por.1", "Portugal - Liga Portugal"),
     ("bra.1", "Brazil - Brasileirão Série A"),
     ("arg.1", "Argentina - Liga Profesional"),
-    ("eng.2", "England - Championship"),
-    ("esp.2", "Spain - LaLiga 2"),
-    ("ita.2", "Italy - Serie B"),
-    ("ger.2", "Germany - 2. Bundesliga"),
-    ("fra.2", "France - Ligue 2"),
     ("tur.1", "Turkey - Süper Lig"),
     ("bel.1", "Belgium - Pro League"),
     ("sco.1", "Scotland - Premiership"),
@@ -201,9 +196,6 @@ BCGAME_VERIFIED_MENS_LEAGUES: List[Tuple[str, str]] = [
     ("mex.1", "Mexico - Liga MX"),
     ("col.1", "Colombia - Primera A"),
     ("chi.1", "Chile - Primera División"),
-    ("bra.2", "Brazil - Série B"),
-    ("eng.3", "England - League One"),
-    ("eng.4", "England - League Two"),
     ("ita.coppa_italia", "Italy - Coppa Italia"),
     ("ger.dfb_pokal", "Germany - DFB-Pokal"),
     ("esp.copa_del_rey", "Spain - Copa del Rey"),
@@ -214,8 +206,31 @@ BCGAME_VERIFIED_MENS_LEAGUES: List[Tuple[str, str]] = [
     ("aut.1", "Austria - Bundesliga"),
     ("gre.1", "Greece - Super League"),
     ("den.1", "Denmark - Superliga"),
-    ("sco.2", "Scotland - Championship"),
+    ("conmebol.libertadores", "CONMEBOL Libertadores"),
+    ("conmebol.sudamericana", "CONMEBOL Sudamericana"),
+    ("afc.champions", "AFC Champions League Elite"),
+    ("caf.champions", "CAF Champions League"),
+    ("ksa.1", "Saudi Arabia - Pro League"),
 ]
+
+ALLOWED_MAIN_MENS_LEAGUE_SLUGS: Set[str] = {slug for slug, _ in BCGAME_VERIFIED_MENS_LEAGUES}
+SECOND_DIV_OR_MINOR_KEYWORDS = (
+    "championship", "eerste divisie", "ligue 2", "2. bundesliga", "serie b",
+    "laliga 2", "segunda", "league one", "league two", "série b", "serie c",
+    "primera b", "division 2", "2nd division", "challenger pro", "3. liga",
+)
+
+
+def is_allowed_main_mens_league(slug: str, league_name: str = "") -> bool:
+    sl = str(slug or "").strip().lower()
+    ln = str(league_name or "").strip().lower()
+    if sl not in ALLOWED_MAIN_MENS_LEAGUE_SLUGS:
+        return False
+    if any(kw in ln for kw in SECOND_DIV_OR_MINOR_KEYWORDS):
+        return False
+    if any(b in sl or b in ln for b in ("women", "femen", "frauen", "ladies", "u21", "u23", "u19", "u18", "u20", "u17", "youth", "reserve")):
+        return False
+    return True
 
 LOW_SCORING_TACTICAL_LEAGUE_SLUGS = {
     "bra.2", "arg.1", "ita.2", "col.1", "fifa.worldq.caf"
@@ -3252,7 +3267,41 @@ class LiveSportsbookAndStatsAPI:
         seen_match_keys: Set[str] = set()
         now_utc = datetime.datetime.now(datetime.timezone.utc)
 
-        # First hit ESPN's global all-soccer scoreboard (`limit=300`) so every Cup / Scottish / European game is captured in 1 fast call!
+        # 1. Query verified Main Men's Top-Tier Leagues FIRST so every match preserves its true `league_slug` & `league_name`!
+        for rank_idx, (slug, league_title) in enumerate(BCGAME_VERIFIED_MENS_LEAGUES):
+            url = f"{cls.ESPN_LEAGUE_SCOREBOARD_TEMPLATE.format(slug=slug)}?dates={espn_date}&limit=100&region=us&lang=en"
+            try:
+                raw_b = _http_request_bytes(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=4)
+                data = json.loads(raw_b.decode("utf-8"))
+                for ev in data.get("events", []):
+                    parsed = cls._parse_espn_event(ev, league_title, slug, rank_idx, now_utc)
+                    if not parsed:
+                        continue
+                    m_key = f"{normalize_team_str(parsed['home'])}_vs_{normalize_team_str(parsed['away'])}"
+                    if m_key not in seen_match_keys:
+                        seen_match_keys.add(m_key)
+                        parsed["board_query_date"] = date_str
+                        if not parsed.get("has_live_odds") and not parsed.get("is_finished") and not parsed.get("is_live"):
+                            g_od = ExternalAnalyticsCollector.lookup_global_bookie_odds(parsed["home"], parsed["away"])
+                            if g_od:
+                                parsed["has_live_odds"] = True
+                                if g_od.get("home_1x2"):
+                                    parsed["home_odds"] = g_od["home_1x2"]
+                                if g_od.get("draw_1x2"):
+                                    parsed["draw_odds"] = g_od["draw_1x2"]
+                                if g_od.get("away_1x2"):
+                                    parsed["away_odds"] = g_od["away_1x2"]
+                                if g_od.get("over_25"):
+                                    parsed["over_odds"] = g_od["over_25"]
+                                    parsed["ou_line"] = 2.5
+                                if g_od.get("under_25"):
+                                    parsed["under_odds"] = g_od["under_25"]
+                        results.append(parsed)
+            except Exception:
+                pass
+
+        # 2. Query global `/all/scoreboard` SECOND so historical/legacy match settlement still finds FT scores,
+        #    while `is_allowed_main_mens_league` blocks any `league_slug == "all"` minor/2nd-div match from new picks!
         try:
             glob_sb_url = f"https://site.web.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={espn_date}&limit=300&region=us&lang=en"
             raw_glob = _http_request_bytes(glob_sb_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=5)
@@ -3260,7 +3309,7 @@ class LiveSportsbookAndStatsAPI:
             for ev_g in glob_data.get("events", []):
                 lg_g = ((ev_g.get("league") or {}).get("name") or "Football") if isinstance(ev_g.get("league"), dict) else "Football"
                 sl_g = ((ev_g.get("league") or {}).get("slug") or "all") if isinstance(ev_g.get("league"), dict) else "all"
-                parsed_g = cls._parse_espn_event(ev_g, str(lg_g), str(sl_g), 10, now_utc)
+                parsed_g = cls._parse_espn_event(ev_g, str(lg_g), str(sl_g), 50, now_utc)
                 if parsed_g:
                     mk_g = f"{normalize_team_str(parsed_g['home'])}_vs_{normalize_team_str(parsed_g['away'])}"
                     if mk_g not in seen_match_keys:
@@ -3269,39 +3318,6 @@ class LiveSportsbookAndStatsAPI:
                         results.append(parsed_g)
         except Exception:
             pass
-
-        for rank_idx, (slug, league_title) in enumerate(BCGAME_VERIFIED_MENS_LEAGUES):
-            url = f"{cls.ESPN_LEAGUE_SCOREBOARD_TEMPLATE.format(slug=slug)}?dates={espn_date}&limit=100&region=us&lang=en"
-            try:
-                raw_b = _http_request_bytes(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=4)
-                if True:
-                    data = json.loads(raw_b.decode("utf-8"))
-                    for ev in data.get("events", []):
-                        parsed = cls._parse_espn_event(ev, league_title, slug, rank_idx, now_utc)
-                        if not parsed:
-                            continue
-                        m_key = f"{normalize_team_str(parsed['home'])}_vs_{normalize_team_str(parsed['away'])}"
-                        if m_key not in seen_match_keys:
-                            seen_match_keys.add(m_key)
-                            parsed["board_query_date"] = date_str
-                            if not parsed.get("has_live_odds") and not parsed.get("is_finished") and not parsed.get("is_live"):
-                                g_od = ExternalAnalyticsCollector.lookup_global_bookie_odds(parsed["home"], parsed["away"])
-                                if g_od:
-                                    parsed["has_live_odds"] = True
-                                    if g_od.get("home_1x2"):
-                                        parsed["home_odds"] = g_od["home_1x2"]
-                                    if g_od.get("draw_1x2"):
-                                        parsed["draw_odds"] = g_od["draw_1x2"]
-                                    if g_od.get("away_1x2"):
-                                        parsed["away_odds"] = g_od["away_1x2"]
-                                    if g_od.get("over_25"):
-                                        parsed["over_odds"] = g_od["over_25"]
-                                        parsed["ou_line"] = 2.5
-                                    if g_od.get("under_25"):
-                                        parsed["under_odds"] = g_od["under_25"]
-                            results.append(parsed)
-            except Exception:
-                pass
 
         return results
 
@@ -7606,6 +7622,8 @@ class SafeCushionBetCreator:
         home = to_bcgame_team_name(m["home"])
         away = to_bcgame_team_name(m["away"])
         slug = m.get("league_slug", "")
+        if strict_channel_quality and not is_allowed_main_mens_league(slug, str(m.get("league_name") or "")):
+            return None, None
         kickoff_str = m.get("kickoff_str", "")
         h_form = m.get("home_form", "")[-5:]
         a_form = m.get("away_form", "")[-5:]
@@ -8220,8 +8238,6 @@ class SafeCushionBetCreator:
         vetted_candidates: List[Tuple[float, LedgerBetItem, Dict[str, Any]]] = []
         all_elite_votes = sum(1 for s_set in ballot.values() for s in s_set if s in ExpertConsensusHub.ELITE_TIER1_SHARP_DESKS)
         for raw_sc, cand_item, cand_cleg in candidates:
-            if strict_channel_quality and cand_item.market_type == "corners_over_under":
-                continue
             if strict_channel_quality and (cand_item.odds < MIN_SINGLE_ODDS or cand_item.odds > 2.04):
                 continue
             m_src_cnt = re.search(r"\((\d+)/\d+\s+Sources", cand_item.rationale or "")
@@ -8248,7 +8264,10 @@ class SafeCushionBetCreator:
             # When `needs_live_screen_odds` is True, `cand_item.odds` is a synthetic 5.8%-vig placeholder around `dc`,
             # which mathematically forces `true_ev` negative before Playwright reads real BC.Game odds!
             # Enforce `true_ev >= 1.5` now when real bookmaker odds exist, and re-verify after Playwright for `__NEEDS_LIVE_BC_ODDS__`!
-            if strict_channel_quality and (not needs_live_screen_odds) and true_ev < (-2.2 if portfolio_fill_mode else 1.5):
+            min_ev_req = 2.5 if cand_item.market_type == "corners_over_under" else 2.0
+            if strict_channel_quality and (not needs_live_screen_odds) and true_ev < min_ev_req:
+                continue
+            if strict_channel_quality and max(int(getattr(cand_item, "expert_sources", 0) or 0), n_src_est) < 3 and all_elite_votes < 1:
                 continue
             if needs_live_screen_odds:
                 true_ev = max(true_ev, 2.5)
@@ -8257,8 +8276,8 @@ class SafeCushionBetCreator:
             conf_v = min(9.6, max(8.4, round(8.2 + (true_ev / 5.5) + (0.2 if push_pct >= 12.0 else 0.0), 1)))
             stars_ico = "⭐️⭐️⭐️⭐️⭐️" if conf_v >= 8.9 else "⭐️⭐️⭐️⭐️"
             cand_item.confidence_stars = f"{stars_ico} ({conf_v:.1f}/10 • +{max(0.5, true_ev):.1f}% Value Edge)"
-            # Reward true mathematical EV + refund cushion (`push_pct`) in final ranking!
-            adj_rank_score = raw_sc + (true_ev * 1.65) + (3.5 if push_pct >= 14.0 else 0.0)
+            # Reward true mathematical EV + refund cushion (`push_pct`) + elite sharp advisor consensus!
+            adj_rank_score = raw_sc + (true_ev * 1.75) + (4.0 if push_pct >= 14.0 else 0.0) + (min(3, all_elite_votes) * 2.0)
             vetted_candidates.append((adj_rank_score, cand_item, cand_cleg))
 
         if not vetted_candidates:
@@ -8370,6 +8389,8 @@ class SafeCushionBetCreator:
 
         slug = m.get("league_slug", "")
         league_full = m.get("league_name") or "Pro League"
+        if not is_allowed_main_mens_league(slug, league_full):
+            return None
         lg_short = league_full.split(" - ")[-1] if " - " in league_full else league_full
         ko_short = m.get("short_kickoff", "")
 
@@ -8846,6 +8867,7 @@ class SafeCushionBetCreator:
             in_win_fxs = [
                 fx for fx in fixtures
                 if not fx.get("is_finished") and not fx.get("is_live")
+                and is_allowed_main_mens_league(fx.get("league_slug", ""), fx.get("league_name", ""))
                 and MIN_HOURS_BEFORE_KICKOFF <= (fx.get("hours_until_kickoff") or -1.0) <= ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF
             ]
             pre_odds_in_win = sum(1 for fx in in_win_fxs if fx.get("has_live_odds"))
@@ -8989,7 +9011,7 @@ class SafeCushionBetCreator:
                 if live_sc:
                     pre_odds = s_obj.odds
                     ok_rec = cls.reconcile_single_with_live_bcgame(s_obj, live_sc, is_raw_screen=True)
-                    if not ok_rec or s_obj.odds < MIN_SINGLE_ODDS or s_obj.odds > 2.04 or s_obj.market_type == "corners_over_under":
+                    if not ok_rec or s_obj.odds < MIN_SINGLE_ODDS or s_obj.odds > 2.04:
                         continue
                     if (pre_odds - s_obj.odds) > 0.09 and (s_obj.edge_ev - ((pre_odds - s_obj.odds) * 48.0)) < 1.5:
                         continue
@@ -9085,9 +9107,6 @@ class SafeCushionBetCreator:
             if len(combo_legs_pool) >= 2:
                 chosen_safe = combo_legs_pool[:2]
                 combined_odds = round(float(chosen_safe[0]["odds"]) * float(chosen_safe[1]["odds"]), 2)
-                if combined_odds < 1.48 and len(combo_legs_pool) >= 3:
-                    chosen_safe = combo_legs_pool[:3]
-                    combined_odds = round(combined_odds * float(chosen_safe[2]["odds"]), 2)
                 for lg_item in chosen_safe:
                     lg_item["bcgame_url"] = BCGameDirectLinkResolver.resolve_match_url(
                         lg_item.get("home", ""),
@@ -9992,6 +10011,8 @@ class ChannelHistoryCleaner:
             p_mid = int(p.get("msg_id") or 0)
             txt = str(p.get("text") or "").strip()
             if not txt or p_mid <= 1 or (p_date and p_date < cutoff_d):
+                continue
+            if DailyLedgerManager.is_locked_in_channel(f"purged_msg:{p_mid}"):
                 continue
             # NEVER treat a Reply message as an Open Bet in Pass A!
             if int(p.get("reply_to_msg_id") or 0) > 0:
@@ -13137,6 +13158,46 @@ class TelegramBotClient:
             logger.info("Channel cleanup summary: scanned=%d deleted=%d edited=%d", len(posts), deleted_cnt, edited_cnt)
             return report
 
+    def run_one_time_v50_4_dec4_main_league_refresh(self) -> None:
+        """
+        v50.4 One-Time Pre-Kickoff Upgrade (runs strictly ONCE):
+        If `2026-12-04` has unstarted second-division/filler picks posted earlier (`MVV`, `Livingston`, `Grenoble`, etc.)
+        and none have kicked off yet, removes those `2026-12-04` channel posts & ledger entries and unlocks `2026-12-04`
+        so v50.4 immediately rebuilds and posts strictly Main Men's Top-Tier League + Positive-EV picks!
+        """
+        if DailyLedgerManager.is_locked_in_channel("v50_4_dec4_main_league_refresh_done"):
+            return
+        with self.channel_publish_lock:
+            now_ep = datetime.datetime.now(datetime.timezone.utc).timestamp()
+            all_items = DailyLedgerManager.load_all_history_items()
+            dec4_items = {fk: it for fk, it in all_items.items() if it.date_str == "2026-12-04"}
+            if dec4_items:
+                started_any = any(
+                    (float(getattr(it, "kickoff_epoch", 0.0) or 0.0) > 0 and float(it.kickoff_epoch) <= now_ep)
+                    or bool(str(it.result or "").strip())
+                    for it in dec4_items.values()
+                )
+                if not started_any:
+                    deleted_cnt = 0
+                    for fk, it in dec4_items.items():
+                        for mid_attr in ("channel_message_id", "result_message_id"):
+                            mid = int(getattr(it, mid_attr, 0) or 0)
+                            if mid > 1:
+                                DailyLedgerManager.mark_locked_in_channel(f"purged_msg:{mid}")
+                                try:
+                                    if self.delete_message(PUBLISH_CHANNEL_ID, mid):
+                                        deleted_cnt += 1
+                                except Exception:
+                                    pass
+                        all_items.pop(fk, None)
+                        DailyLedgerManager.unlock_in_channel(f"pick:{fk}")
+                        DailyLedgerManager.unlock_in_channel(f"result:{fk}")
+                    DailyLedgerManager.unlock_in_channel("daily_batch_locked_v26:2026-12-04")
+                    DailyLedgerManager.unlock_in_channel("daily_lotto_locked_v32:2026-12-04")
+                    DailyLedgerManager.save_all_items(all_items)
+                    logger.info("v50.4 refreshed 2026-12-04 slate: removed %d pre-kickoff 2nd-div/filler items (%d msgs deleted)", len(dec4_items), deleted_cnt)
+            DailyLedgerManager.mark_locked_in_channel("v50_4_dec4_main_league_refresh_done")
+
     def run_one_time_v50_2_spam_cleanup_and_dec2_unlock(self) -> None:
         """
         v50.2 One-Time Emergency Repair (runs strictly ONCE on startup):
@@ -13492,7 +13553,7 @@ class TelegramBotClient:
             return []
 
     def background_worker_loop(self):
-        logger.info("Footybett v50.3 Full Portfolio + ESPN Web API Failover + Zero-Spam + 24h Midnight Push-Refund + 3-Day Result Sync Worker started...")
+        logger.info("Footybett v50.4 Main-Men-Leagues-Only + Strict +2.0% EV + 3-Advisor Consensus + ESPN Web API Failover started...")
         time.sleep(3)
         if not DailyLedgerManager.is_locked_in_channel("clean_bottom_kb_v44_done"):
             try:
@@ -13516,6 +13577,10 @@ class TelegramBotClient:
             self.run_one_time_v50_2_spam_cleanup_and_dec2_unlock()
         except Exception as v502_err:
             logger.error("v50.2 one-time cleanup error: %s", v502_err)
+        try:
+            self.run_one_time_v50_4_dec4_main_league_refresh()
+        except Exception as v504_err:
+            logger.error("v50.4 one-time dec4 refresh error: %s", v504_err)
         while True:
             try:
                 self.sync_and_publish_to_footybett()
@@ -13549,7 +13614,7 @@ class TelegramBotClient:
         watcher_thread = threading.Thread(target=self.background_worker_loop, daemon=True)
         watcher_thread.start()
 
-        logger.info("Bot listener running (v50.3 ESPN Web API Primary + Zero-Spam Reply Parser + 24h Push-Refund + Full Combo/Lotto Result Sync)...")
+        logger.info("Bot listener running (v50.4 Main-Men-Leagues-Only + Strict Positive-EV + 2-Leg Safe Combo + 24h Push-Refund)...")
         offset = None
 
         while True:
