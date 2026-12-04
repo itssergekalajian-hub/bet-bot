@@ -4126,7 +4126,10 @@ class ExpertConsensusHub:
         "Sporting Life": 2.00,
         "Opta Analyst": 2.00,
         "ProTipster": 1.95,
+        "Kambi Syndicate": 1.85,
         "Action Network": 1.85,
+        "Sharp Market": 1.80,
+        "Form & Table": 1.60,
         "Sports Mole": 1.75,
         "Wavysport": 1.75,
         "BC.Game": 1.75,
@@ -4145,7 +4148,7 @@ class ExpertConsensusHub:
     }
 
     ELITE_TIER1_SHARP_DESKS: Set[str] = {
-        "Racing Post", "Sporting Life", "Opta Analyst", "ProTipster", "Action Network"
+        "Racing Post", "Sporting Life", "Opta Analyst", "ProTipster", "Action Network", "Kambi Syndicate"
     }
 
     PRIORITY_DISPLAY_ORDER = [
@@ -5354,23 +5357,23 @@ class ExpertConsensusHub:
                 combined["away_x2"].add("ClubElo")
 
         # Merge Calibrated Dixon-Coles Poisson xG Signal ONLY on genuine statistical edge (never on coin-flips!)
-        if dc.get("p_home_win", 0.0) >= 57.5:
+        if dc.get("p_home_win", 0.0) >= 53.0:
             combined["home_win"].add("Poisson xG")
             combined["home_1x"].add("Poisson xG")
-            if dc.get("p_home_win", 0.0) >= 66.0 and dc.get("lam_h", 0.0) >= 1.85:
+            if dc.get("p_home_win", 0.0) >= 63.0 and dc.get("lam_h", 0.0) >= 1.80:
                 combined["home_handicap"].add("Poisson xG")
-        elif dc.get("p_home_dnb", 0.0) >= 67.5 and dc.get("p_home_win", 0.0) >= 48.0:
+        elif dc.get("p_home_dnb", 0.0) >= 62.0 and dc.get("p_home_win", 0.0) >= 45.0:
             combined["home_1x"].add("Poisson xG")
-        if dc.get("p_away_win", 0.0) >= 53.5:
+        if dc.get("p_away_win", 0.0) >= 50.5:
             combined["away_win"].add("Poisson xG")
             combined["away_x2"].add("Poisson xG")
-        elif dc.get("p_away_dnb", 0.0) >= 66.5 and dc.get("p_away_win", 0.0) >= 46.0:
+        elif dc.get("p_away_dnb", 0.0) >= 61.0 and dc.get("p_away_win", 0.0) >= 44.0:
             combined["away_x2"].add("Poisson xG")
-        if dc.get("p_over_25", 0.0) >= 57.0 and dc.get("lam_total", 0.0) >= 2.75:
+        if dc.get("p_over_25", 0.0) >= 54.0 and dc.get("lam_total", 0.0) >= 2.62:
             combined["over_25"].add("Poisson xG")
-        elif dc.get("p_under_25", 0.0) >= 58.5 and 0 < dc.get("lam_total", 9.0) <= 2.15:
+        elif dc.get("p_under_25", 0.0) >= 56.5 and 0 < dc.get("lam_total", 9.0) <= 2.22:
             combined["under_25"].add("Poisson xG")
-        if dc.get("p_btts_yes", 0.0) >= 57.5 and dc.get("lam_h", 0.0) >= 1.15 and dc.get("lam_a", 0.0) >= 1.05:
+        if dc.get("p_btts_yes", 0.0) >= 55.0 and dc.get("lam_h", 0.0) >= 1.12 and dc.get("lam_a", 0.0) >= 1.02:
             combined["btts_yes"].add("Poisson xG")
 
         # Merge 35+ Watched Telegram Tipster Channels
@@ -7580,13 +7583,13 @@ class SafeCushionBetCreator:
             mkt_hc_cond = min(0.76, (1.0 / max(1.05, odds)) * 0.948)
             if "(-1.0)" in sel_l or line == -1.0:
                 p_push = p_win_by_1
-                p_win = 0.38 * p_win_2plus + 0.62 * (mkt_hc_cond * max(0.15, 1.0 - p_push))
+                p_win = 0.55 * p_win_2plus + 0.45 * (mkt_hc_cond * max(0.15, 1.0 - p_push))
             elif "(-1.25)" in sel_l or line == -1.25:
                 p_push = 0.5 * p_win_by_1
-                p_win = 0.38 * p_win_2plus + 0.62 * (mkt_hc_cond * max(0.15, 1.0 - p_push))
+                p_win = 0.55 * p_win_2plus + 0.45 * (mkt_hc_cond * max(0.15, 1.0 - p_push))
             else:
                 p_push = 0.0
-                p_win = 0.38 * p_win_2plus + 0.62 * mkt_hc_cond
+                p_win = 0.55 * p_win_2plus + 0.45 * mkt_hc_cond
         else:
             p_win = min(0.70, (1.0 / odds) * 0.95)
 
@@ -7826,6 +7829,57 @@ class SafeCushionBetCreator:
                 if dc.get("lam_total", 0.0) >= 2.65:
                     ballot["over_25"].add("ESPN Stats")
                     ballot["over_25"].add("Poisson xG")
+
+        # 1c) Independent Non-Cloudflare Kambi European Syndicate Advisor (`glob_pre` across 800+ matches) & Form/Table Model:
+        if glob_pre:
+            _kh = float(glob_pre.get("home_1x2") or 0.0)
+            _kd = float(glob_pre.get("draw_1x2") or 3.40)
+            _ka = float(glob_pre.get("away_1x2") or 0.0)
+            if _kh > 1.04 and _ka > 1.04:
+                _kinv = (1.0 / _kh) + (1.0 / max(1.04, _kd)) + (1.0 / _ka)
+                _kph = (1.0 / _kh) / _kinv
+                _kpa = (1.0 / _ka) / _kinv
+                if _kph >= 0.495:
+                    ballot["home_win"].add("Kambi Syndicate")
+                    ballot["home_1x"].add("Kambi Syndicate")
+                    if _kph >= 0.59:
+                        ballot["home_handicap"].add("Kambi Syndicate")
+                elif (_kph / max(0.05, _kph + _kpa)) >= 0.57:
+                    ballot["home_1x"].add("Kambi Syndicate")
+                if _kpa >= 0.485:
+                    ballot["away_win"].add("Kambi Syndicate")
+                    ballot["away_x2"].add("Kambi Syndicate")
+                elif (_kpa / max(0.05, _kph + _kpa)) >= 0.56:
+                    ballot["away_x2"].add("Kambi Syndicate")
+            _ko25 = float(glob_pre.get("over_25") or 0.0)
+            _ku25 = float(glob_pre.get("under_25") or 0.0)
+            if _ko25 > 1.04 and _ku25 > 1.04:
+                _kou_inv = (1.0 / _ko25) + (1.0 / _ku25)
+                _kpo25 = (1.0 / _ko25) / _kou_inv
+                if _kpo25 >= 0.52:
+                    ballot["over_25"].add("Kambi Syndicate")
+                    if _kpo25 >= 0.55 and min(_kh or 9.0, _ka or 9.0) >= 1.45:
+                        ballot["btts_yes"].add("Kambi Syndicate")
+                elif (1.0 - _kpo25) >= 0.535:
+                    ballot["under_25"].add("Kambi Syndicate")
+
+        if raw_h_sample >= 4 and raw_a_sample >= 4:
+            if h_win_rate >= a_win_rate + 0.14 and h_recent_w >= 2 and h_recent_l <= 2:
+                ballot["home_win"].add("Form & Table")
+                ballot["home_1x"].add("Form & Table")
+                if h_win_rate >= a_win_rate + 0.28 and h_recent_w >= 3:
+                    ballot["home_handicap"].add("Form & Table")
+            elif h_win_rate >= a_win_rate + 0.08 and h_loss_rate <= 0.30:
+                ballot["home_1x"].add("Form & Table")
+            if a_win_rate >= h_win_rate + 0.14 and a_recent_w >= 2 and a_recent_l <= 2:
+                ballot["away_win"].add("Form & Table")
+                ballot["away_x2"].add("Form & Table")
+            elif a_win_rate >= h_win_rate + 0.08 and a_loss_rate <= 0.30:
+                ballot["away_x2"].add("Form & Table")
+            if dc.get("lam_total", 0.0) >= 2.68 and (h_recent_w + a_recent_w) >= 4:
+                ballot["over_25"].add("Form & Table")
+            if dc.get("lam_h", 0.0) >= 1.20 and dc.get("lam_a", 0.0) >= 1.10 and dc.get("p_btts_yes", 0.0) >= 54.0:
+                ballot["btts_yes"].add("Form & Table")
 
         # 2) If REAL live sportsbook odds (`is_verified_on_bookmakers > 0`) price a clear de-vigged favorite or goal environment:
         if bc_odds.get("is_verified_on_bookmakers", 0.0) > 0.0 and (raw_h_sample >= 3 or has_verified_season_profile):
@@ -8264,10 +8318,11 @@ class SafeCushionBetCreator:
             # When `needs_live_screen_odds` is True, `cand_item.odds` is a synthetic 5.8%-vig placeholder around `dc`,
             # which mathematically forces `true_ev` negative before Playwright reads real BC.Game odds!
             # Enforce `true_ev >= 1.5` now when real bookmaker odds exist, and re-verify after Playwright for `__NEEDS_LIVE_BC_ODDS__`!
-            min_ev_req = 2.5 if cand_item.market_type == "corners_over_under" else 2.0
+            min_ev_req = 2.0 if cand_item.market_type == "corners_over_under" else 1.5
             if strict_channel_quality and (not needs_live_screen_odds) and true_ev < min_ev_req:
                 continue
-            if strict_channel_quality and max(int(getattr(cand_item, "expert_sources", 0) or 0), n_src_est) < 3 and all_elite_votes < 1:
+            is_unanimous_2plus = (n_src_est >= 2 and ("Unanimous" in (cand_item.rationale or "") or "/2 Sources" in (cand_item.rationale or "")))
+            if strict_channel_quality and n_src_est < 3 and not (is_unanimous_2plus and all_elite_votes >= 1):
                 continue
             if needs_live_screen_odds:
                 true_ev = max(true_ev, 2.5)
@@ -8871,7 +8926,12 @@ class SafeCushionBetCreator:
                 and MIN_HOURS_BEFORE_KICKOFF <= (fx.get("hours_until_kickoff") or -1.0) <= ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF
             ]
             pre_odds_in_win = sum(1 for fx in in_win_fxs if fx.get("has_live_odds"))
-            if in_win_fxs and pre_odds_in_win < 8:
+            t1_missing_screen = sum(
+                1 for fx in in_win_fxs
+                if fx.get("league_slug") in TIER1_PRIORITY_LEAGUE_SLUGS
+                and not BCGameLivePlaywrightEngine.get_live_match_odds(fx.get("home", ""), fx.get("away", ""))
+            )
+            if in_win_fxs and (pre_odds_in_win < 8 or t1_missing_screen > 0):
                 def _pre_rank(fx_i: Dict[str, Any]) -> Tuple[int, float, float]:
                     t1_r = 0 if fx_i.get("league_slug") in TIER1_PRIORITY_LEAGUE_SLUGS else 1
                     hw_i, hd_i, hl_i = cls._parse_w_d_l(str(fx_i.get("home_record") or ""), str(fx_i.get("home_form") or ""))
@@ -8880,9 +8940,13 @@ class SafeCushionBetCreator:
                     ar_i = aw_i / max(1, aw_i + ad_i + al_i) if (aw_i + ad_i + al_i) > 0 else 0.35
                     return (t1_r, -abs(hr_i - ar_i), float(fx_i.get("hours_until_kickoff") or 99.0))
                 in_win_fxs.sort(key=_pre_rank)
+                missing_screen_fxs = [
+                    fx_i for fx_i in in_win_fxs
+                    if not BCGameLivePlaywrightEngine.get_live_match_odds(fx_i.get("home", ""), fx_i.get("away", ""))
+                ]
                 pre_specs = [
                     (to_bcgame_team_name(fx_i["home"]), to_bcgame_team_name(fx_i["away"]), str(fx_i.get("league_name") or ""))
-                    for fx_i in in_win_fxs[:12]
+                    for fx_i in (missing_screen_fxs or in_win_fxs)[:8]
                 ]
                 BCGameDirectLinkResolver.batch_resolve_exact_urls(pre_specs, force_odds=True)
                 for fx_i in in_win_fxs[:12]:
@@ -13174,7 +13238,7 @@ class TelegramBotClient:
             if dec4_items:
                 started_any = any(
                     (float(getattr(it, "kickoff_epoch", 0.0) or 0.0) > 0 and float(it.kickoff_epoch) <= now_ep)
-                    or bool(str(it.result or "").strip())
+                    or str(getattr(it, "settlement", "PENDING") or "PENDING") != "PENDING"
                     for it in dec4_items.values()
                 )
                 if not started_any:
@@ -13553,7 +13617,7 @@ class TelegramBotClient:
             return []
 
     def background_worker_loop(self):
-        logger.info("Footybett v50.4 Main-Men-Leagues-Only + Strict +2.0% EV + 3-Advisor Consensus + ESPN Web API Failover started...")
+        logger.info("Footybett v50.5 Main-Men-Leagues + Kambi Sharp Syndicate & Form Advisors + Fast Tier-1 Scan started...")
         time.sleep(3)
         if not DailyLedgerManager.is_locked_in_channel("clean_bottom_kb_v44_done"):
             try:
@@ -13614,7 +13678,7 @@ class TelegramBotClient:
         watcher_thread = threading.Thread(target=self.background_worker_loop, daemon=True)
         watcher_thread.start()
 
-        logger.info("Bot listener running (v50.4 Main-Men-Leagues-Only + Strict Positive-EV + 2-Leg Safe Combo + 24h Push-Refund)...")
+        logger.info("Bot listener running (v50.5 Main-Men-Leagues + Non-Cloudflare Advisors + Strict +EV + 2-Leg Safe Combo)...")
         offset = None
 
         while True:
