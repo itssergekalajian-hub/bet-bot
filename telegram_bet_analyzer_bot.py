@@ -121,7 +121,9 @@ BCGAME_LEAGUE_BOARD_URLS: Dict[str, str] = {
 }
 
 TRACKING_START_DATE = "2026-11-15"
-MIN_SINGLE_ODDS = 1.68
+MONTHLY_STARTING_BANKROLL_USD = 1000.0
+MIN_SINGLE_ODDS = 1.42
+MIN_AGGRESSIVE_LINE_ODDS = 1.65
 MAX_DAILY_SINGLES = 4
 
 MIN_HOURS_BEFORE_KICKOFF = 0.25
@@ -222,7 +224,40 @@ SECOND_DIV_OR_MINOR_KEYWORDS = (
 )
 
 
-def is_allowed_main_mens_league(slug: str, league_name: str = "") -> bool:
+DOMESTIC_CUP_SLUGS = {
+    "eng.fa", "eng.league_cup", "esp.copa_del_rey",
+    "ita.coppa_italia", "ger.dfb_pokal", "fra.coupe_de_france",
+}
+
+TOP_FLIGHT_CUP_CLUB_TOKENS = {
+    # England Premier League
+    "arsenal", "aston villa", "bournemouth", "brentford", "brighton", "chelsea", "crystal palace",
+    "everton", "fulham", "ipswich", "leicester", "liverpool", "manchester city", "manchester united",
+    "newcastle", "nottingham forest", "southampton", "tottenham", "west ham", "wolverhampton", "leeds", "burnley",
+    # Spain LaLiga
+    "barcelona", "real madrid", "atletico madrid", "athletic bilbao", "athletic club", "real sociedad",
+    "real betis", "villarreal", "sevilla", "valencia", "girona", "celta", "osasuna", "getafe",
+    "mallorca", "rayo vallecano", "alaves", "leganes", "espanyol", "las palmas", "valladolid",
+    # Italy Serie A
+    "inter milan", "inter milano", "ac milan", "juventus", "napoli", "roma", "lazio", "atalanta",
+    "fiorentina", "bologna", "torino", "udinese", "genoa", "como", "parma", "cagliari", "lecce",
+    "hellas verona", "empoli", "monza", "venezia", "sassuolo",
+    # Germany Bundesliga
+    "bayern munich", "borussia dortmund", "bayer leverkusen", "rb leipzig", "stuttgart", "eintracht frankfurt",
+    "freiburg", "wolfsburg", "werder bremen", "mainz", "hoffenheim", "augsburg", "monchengladbach",
+    "union berlin", "bochum", "st pauli", "heidenheim", "holstein kiel", "koln", "hamburger",
+    # France Ligue 1
+    "paris saint germain", "marseille", "monaco", "lille", "lyon", "nice", "lens", "rennes",
+    "strasbourg", "reims", "toulouse", "brest", "nantes", "montpellier", "auxerre", "angers", "saint etienne", "le havre",
+}
+
+
+def _is_top_flight_cup_club(team_name: str) -> bool:
+    tn = normalize_team_str(to_bcgame_team_name(team_name))
+    return any(tok in tn for tok in TOP_FLIGHT_CUP_CLUB_TOKENS)
+
+
+def is_allowed_main_mens_league(slug: str, league_name: str = "", home: str = "", away: str = "") -> bool:
     sl = str(slug or "").strip().lower()
     ln = str(league_name or "").strip().lower()
     if sl not in ALLOWED_MAIN_MENS_LEAGUE_SLUGS:
@@ -231,6 +266,11 @@ def is_allowed_main_mens_league(slug: str, league_name: str = "") -> bool:
         return False
     if any(b in sl or b in ln for b in ("women", "femen", "frauen", "ladies", "u21", "u23", "u19", "u18", "u20", "u17", "youth", "reserve")):
         return False
+    # Block early-round lower-league Cup traps (e.g. Reading vs Stockport, Grimsby vs Oldham, Wimborne vs Bradford):
+    # Domestic cup ties are ONLY allowed when BOTH clubs are top-flight 1st-division clubs!
+    if sl in DOMESTIC_CUP_SLUGS and (home or away):
+        if not (_is_top_flight_cup_club(home) and _is_top_flight_cup_club(away)):
+            return False
     return True
 
 LOW_SCORING_TACTICAL_LEAGUE_SLUGS = {
@@ -2389,6 +2429,8 @@ class BankrollStakeSizer:
             eff_odds = cls.get_effective_win_odds(item)
             return round(r_risk * (eff_odds - 1.0), 2)
         elif "LOST" in item.settlement:
+            if abs(float(getattr(item, "settled_odds", 0.0) or 0.0) - 0.50) < 1e-4:
+                return -0.50
             return -1.00
         return 0.0
 
@@ -4067,40 +4109,27 @@ class LiveSportsbookAndStatsAPI:
                     item.settled_odds = item.odds
                     item.settled_note = ""
 
-                # v36.0 STRICT PRINTED SAFE ALT CHECK (Zero Ghost Safe Alts!):
-                # NEVER invent `item.alt_bcgame_line` during settlement! Only evaluate `alt_bcgame_line` if it was
-                # genuinely populated & printed on the Open Card before kickoff (and never on 2026-11-22 where Safe Alt was hidden).
-                if is_finished and primary_res in ["PUSH ➖", "LOST ❌"] and item.alt_bcgame_line:
-                    alt_raw = item.alt_bcgame_line.split("(or")[0].split("[")[0].strip()
-                    m_alt_odd = re.search(r"@\s*(\d+\.\d+)", alt_raw)
-                    alt_odd_val = float(m_alt_odd.group(1)) if m_alt_odd else 1.28
-                    alt_sel_clean = re.sub(r"\(\s*@\s*\d+\.\d+\s*\)", "", alt_raw).strip()
-                    alt_low = alt_sel_clean.lower()
-                    if "corner" in alt_low:
-                        alt_mtype = "corners_over_under"
-                    elif "over" in alt_low or "under" in alt_low:
-                        alt_mtype = "goals_over_under"
-                    elif "draw no bet" in alt_low:
-                        alt_mtype = "dnb"
-                    elif "both teams" in alt_low or "btts" in alt_low:
-                        alt_mtype = "btts"
+                # v51.0 STRICT HONEST SINGLE-SELECTION GRADING (Zero Safe-Alt Bailouts!):
+                # Grade 100% strictly on `item.selection` (including exact half-win / half-loss math on -0.75 / -1.25 Asian Handicaps).
+                item.won_via_safe_alt = False
+                if is_finished and item.market_type == "handicap" and item.line is not None and abs(abs(float(item.line)) % 0.5 - 0.25) < 1e-6:
+                    for_aw_q = cls._is_away_team_selected(item.selection, item.team_home, item.team_away)
+                    diff_q = (ga - gh) if for_aw_q else (gh - ga)
+                    adj_q = diff_q + float(item.line)
+                    if adj_q > 0.30:
+                        item.settlement = "WON ✅"
+                        item.settled_odds = item.odds
+                    elif abs(adj_q - 0.25) < 1e-6:
+                        item.settlement = "WON ✅"
+                        item.settled_odds = round(1.0 + 0.5 * (item.odds - 1.0), 4)
+                        item.settled_note = "Half-Win / Half-Push (+50% Profit)"
+                    elif abs(adj_q + 0.25) < 1e-6:
+                        item.settlement = "LOST ❌"
+                        item.settled_odds = 0.50
+                        item.settled_note = "Half-Loss / Half-Refund (-$50.00)"
                     else:
-                        alt_mtype = "1x2"
-                    m_alt_ln = re.search(r"(?:over|under)\s+(\d+\.\d+|\d+)", alt_low)
-                    alt_ln_val = float(m_alt_ln.group(1)) if m_alt_ln else None
-
-                    alt_res = cls.grade_single_condition(
-                        alt_mtype, alt_sel_clean, alt_ln_val, gh, ga, is_finished,
-                        item.team_home, item.team_away, tot_corners=tot_corners_val
-                    )
-                    if alt_res == "PUSH ➖" and primary_res == "LOST ❌":
-                        # e.g. Como 1907 vs Cagliari Calcio (Over 2.5 Primary + Safe Alt Over 2.0 -> 2-0 FT = 2 Goals REFUND, NOT a Loss!)
-                        item.settlement = "PUSH ➖"
-                        item.won_via_safe_alt = True
-                        item.settled_odds = 1.00
-                        item.settled_note = f"🛡️ Safe Alt Refund: {alt_sel_clean} (Stake Refunded / 0.00R — Not an L)"
-                        item.loss_autopsy = ""
-                        item.failure_mode = ""
+                        item.settlement = "LOST ❌"
+                        item.settled_odds = 0.0
 
                 # Fetch full match boxscore details for BOTH wins and losses when finished!
                 if is_finished and event_id and not box_stats:
@@ -7609,7 +7638,10 @@ class SafeCushionBetCreator:
         p_win = 0.50
         p_push = 0.0
 
-        if market_type == "1x2":
+        if market_type == "1x2" and ("double chance" in sel_l or "(1x)" in sel_l or "(x2)" in sel_l):
+            p_win = (p_a + p_d) if for_away else (p_h + p_d)
+            p_push = 0.0
+        elif market_type == "1x2":
             p_win = p_a if for_away else p_h
             p_push = 0.0
         elif market_type == "dnb" or "draw no bet" in sel_l:
@@ -7696,7 +7728,7 @@ class SafeCushionBetCreator:
         home = to_bcgame_team_name(m["home"])
         away = to_bcgame_team_name(m["away"])
         slug = m.get("league_slug", "")
-        if strict_channel_quality and not is_allowed_main_mens_league(slug, str(m.get("league_name") or "")):
+        if strict_channel_quality and not is_allowed_main_mens_league(slug, str(m.get("league_name") or ""), home, away):
             return None, None
         kickoff_str = m.get("kickoff_str", "")
         h_form = m.get("home_form", "")[-5:]
@@ -8324,7 +8356,7 @@ class SafeCushionBetCreator:
         if (
             ok_m8
             and bc_odds.get("avail_over_20", 0.0) > 0.0
-            and 1.62 <= bc_odds["over_20"] <= 1.98
+            and MIN_SINGLE_ODDS <= bc_odds["over_20"] <= 1.98
             and not has_btts_no_signal
             and not away_weak_attack
             and not home_weak_attack
@@ -8349,13 +8381,13 @@ class SafeCushionBetCreator:
             ok_m8
             and n_f8 >= 2
             and 1.62 <= bc_odds["over_25"] <= 1.98
-            and bc_odds["over_20"] < 1.62
+            and (bc_odds.get("avail_over_20", 0.0) <= 0.0 or bc_odds["over_20"] < MIN_SINGLE_ODDS or dc["lam_total"] >= 3.05)
             and not has_btts_no_signal
             and not away_weak_attack
             and not home_weak_attack
-            and dc["lam_h"] >= 1.25
-            and dc["lam_a"] >= 1.08
-            and dc["lam_total"] >= 2.72
+            and dc["lam_h"] >= 1.35
+            and dc["lam_a"] >= 1.16
+            and dc["lam_total"] >= 2.85
             and combined_draws <= 2
             and not is_tactical
             and league_label not in low_goal_traps
@@ -8420,6 +8452,59 @@ class SafeCushionBetCreator:
                 n_src_est = head_s.count("+") + 1 + (int(plus_more.group(1)) - 1 if plus_more else 0)
             else:
                 n_src_est = 2
+
+            # v51.0 SMART UNIFIED SINGLE-LINE SELECTOR (Zero 2-Option Confusion!):
+            # Automatically chooses the safer refund-protected line (`DNB`, `-1.0`, `Over 2.0`, or `1x2 @ 1.42-1.67`)
+            # whenever draw or 1-goal margin risk is present, outputting ONE authoritative selection per match!
+            _sel_low_c = (cand_item.selection or "").lower()
+            _is_aw_c = LiveSportsbookAndStatsAPI._is_away_team_selected(cand_item.selection, home, away)
+            _pk_team_c = away if _is_aw_c else home
+            _dc_code_c = "X2" if _is_aw_c else "1X"
+            if cand_item.market_type == "1x2" and "double chance" not in _sel_low_c and cand_item.odds >= 1.65:
+                _side_wp = dc["p_away_win"] if _is_aw_c else dc["p_home_win"]
+                if dc["p_draw"] >= 23.5 or combined_draws >= 3 or n_src_est < 4 or _side_wp < 58.0:
+                    _dnb_k = "dnb_away" if _is_aw_c else "dnb_home"
+                    _dc_k = "dc_x2" if _is_aw_c else "dc_1x"
+                    if MIN_SINGLE_ODDS <= float(bc_odds.get(_dnb_k) or 0.0) <= 1.85:
+                        cand_item.market_type = "dnb"
+                        cand_item.selection = f"Main Tab ➔ Draw No Bet ➔ {_pk_team_c}"
+                        cand_item.line = None
+                        cand_item.odds = round(float(bc_odds[_dnb_k]), 2)
+                        cand_item.rationale = f"{_pk_team_c} hold the clear matchup edge with full $100 stake refund protection on a draw."
+                        raw_sc += 3.5
+                    elif MIN_SINGLE_ODDS <= float(bc_odds.get(_dc_k) or 0.0) <= 1.65:
+                        cand_item.market_type = "1x2"
+                        cand_item.selection = f"Main Tab ➔ Double Chance ➔ {_pk_team_c} or Draw ({_dc_code_c})"
+                        cand_item.line = None
+                        cand_item.odds = round(float(bc_odds[_dc_k]), 2)
+                        cand_item.rationale = f"High-safety cushion backing {_pk_team_c} or Draw ({_dc_code_c}) — cashes on both win and draw."
+                        raw_sc += 3.0
+            elif cand_item.market_type == "handicap":
+                _fav_1x2_k = "away_1x2" if _is_aw_c else "home_1x2"
+                _m10_av_k = "avail_ah_away_m10" if _is_aw_c else "avail_ah_home_m10"
+                _m10_od_k = "ah_away_m10" if _is_aw_c else "ah_home_m10"
+                if MIN_SINGLE_ODDS <= float(bc_odds.get(_fav_1x2_k) or 0.0) <= 1.67:
+                    cand_item.market_type = "1x2"
+                    cand_item.selection = f"Main Tab ➔ 1x2 ➔ {_pk_team_c}"
+                    cand_item.line = None
+                    cand_item.odds = round(float(bc_odds[_fav_1x2_k]), 2)
+                    cand_item.rationale = f"{_pk_team_c} hold strong win control without needing a 2-goal margin."
+                    raw_sc += 4.0
+                elif ("-1.5" in _sel_low_c or "0:1" in _sel_low_c or "1:0" in _sel_low_c) and float(bc_odds.get(_m10_av_k) or 0.0) > 0 and MIN_SINGLE_ODDS <= float(bc_odds.get(_m10_od_k) or 0.0) <= 1.98:
+                    cand_item.selection = f"Handicaps Tab ➔ Handicap ➔ {_pk_team_c} (-1.0)"
+                    cand_item.line = -1.0
+                    cand_item.odds = round(float(bc_odds[_m10_od_k]), 2)
+                    cand_item.rationale = f"{_pk_team_c} (-1.0) cashes on a 2+ goal win and refunds 100% of stake on a 1-goal win."
+                    raw_sc += 3.5
+            elif (cand_item.market_type == "goals_over_under" and "over 2.5" in _sel_low_c) or cand_item.market_type == "btts":
+                if (dc["lam_total"] < 3.05 or combined_draws >= 2 or n_src_est < 4) and float(bc_odds.get("avail_over_20") or 0.0) > 0 and MIN_SINGLE_ODDS <= float(bc_odds.get("over_20") or 0.0) <= 1.85:
+                    cand_item.market_type = "goals_over_under"
+                    cand_item.selection = "Main Tab ➔ Total ➔ Over 2.0"
+                    cand_item.line = 2.0
+                    cand_item.odds = round(float(bc_odds["over_20"]), 2)
+                    cand_item.rationale = f"Attacking profile in {home} vs {away} — Over 2.0 cashes on 3+ goals and refunds 100% on 2 goals."
+                    raw_sc += 3.5
+            cand_item.alt_bcgame_line = ""
             dec_wr, push_pct, true_ev = cls.calculate_true_calibrated_ev(
                 cand_item.market_type,
                 cand_item.selection,
@@ -8561,7 +8646,7 @@ class SafeCushionBetCreator:
 
         slug = m.get("league_slug", "")
         league_full = m.get("league_name") or "Pro League"
-        if not is_allowed_main_mens_league(slug, league_full):
+        if not is_allowed_main_mens_league(slug, league_full, home, away):
             return None
         lg_short = league_full.split(" - ")[-1] if " - " in league_full else league_full
         ko_short = m.get("short_kickoff", "")
@@ -8756,6 +8841,12 @@ class SafeCushionBetCreator:
         elif "both teams" in sel_l or it_v.market_type == "btts":
             if float(odds_source.get("btts_yes") or 0.0) >= 1.05:
                 it_v.odds = round(float(odds_source["btts_yes"]), 2)
+                matched_real = True
+        elif "double chance" in sel_l or "(1x)" in sel_l or "(x2)" in sel_l:
+            is_aw_dc = LiveSportsbookAndStatsAPI._is_away_team_selected(it_v.selection, h_bc, a_bc)
+            k_dc = "dc_x2" if is_aw_dc else "dc_1x"
+            if float(odds_source.get(k_dc) or 0.0) >= 1.05:
+                it_v.odds = round(float(odds_source[k_dc]), 2)
                 matched_real = True
         elif "draw no bet" in sel_l or it_v.market_type == "dnb":
             is_aw = LiveSportsbookAndStatsAPI._is_away_team_selected(it_v.selection, h_bc, a_bc)
@@ -9058,7 +9149,7 @@ class SafeCushionBetCreator:
             in_win_fxs = [
                 fx for fx in fixtures
                 if not fx.get("is_finished") and not fx.get("is_live")
-                and is_allowed_main_mens_league(fx.get("league_slug", ""), fx.get("league_name", ""))
+                and is_allowed_main_mens_league(fx.get("league_slug", ""), fx.get("league_name", ""), fx.get("home", ""), fx.get("away", ""))
                 and MIN_HOURS_BEFORE_KICKOFF <= (fx.get("hours_until_kickoff") or -1.0) <= ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF
             ]
             pre_odds_in_win = sum(1 for fx in in_win_fxs if fx.get("has_live_odds"))
@@ -9180,8 +9271,9 @@ class SafeCushionBetCreator:
                 continue
             sel_l = s_cand.selection.lower()
             if s_cand.market_type == "corners_over_under":
-                # v44.0 ROI Upgrade: Ban high-variance Corners from Official Daily Singles!
-                continue
+                if corners_count >= 2:
+                    continue
+                corners_count += 1
             elif "under" in sel_l:
                 if under_count >= 2:
                     continue
@@ -9532,23 +9624,106 @@ class BetSlipCardFormatter:
     • Optional 2-Leg Safe Combos and Optional $5 Mega Lottos report explicit W or L status separately.
     """
 
+    MONTH_NAMES_SHORT = {
+        "01": "Jan", "02": "Feb", "03": "Mar", "04": "Apr", "05": "May", "06": "Jun",
+        "07": "Jul", "08": "Aug", "09": "Sep", "10": "Oct", "11": "Nov", "12": "Dec",
+    }
+
     @classmethod
-    def get_totals_summary_tuple(cls, up_to_date: Optional[str] = None) -> Tuple[int, int, float, float]:
+    def get_monthly_summary_details(cls, up_to_date: Optional[str] = None, month_override: Optional[str] = None) -> Dict[str, Any]:
+        ref_date = up_to_date or DailyLedgerManager.get_active_date_str()
+        month_prefix = month_override or ref_date[:7]
+        r_usd = BankrollStakeSizer.get_unit_usd()
         all_items = list(DailyLedgerManager.load_all_history_items().values())
-        settled_singles = [
+        month_items = [
             i for i in all_items
             if i.is_approved
             and not BankrollStakeSizer.is_optional_combo_or_lotto(i)
-            and i.date_str >= TRACKING_START_DATE
+            and i.date_str.startswith(month_prefix)
             and (up_to_date is None or i.date_str <= up_to_date)
-            and i.settlement in ["WON ✅", "LOST ❌"]
+            and i.settlement in ["WON ✅", "LOST ❌", "PUSH ➖"]
         ]
-        won = sum(1 for i in settled_singles if "WON" in i.settlement)
-        lost = sum(1 for i in settled_singles if "LOST" in i.settlement)
+        won = sum(1 for i in month_items if "WON" in i.settlement)
+        push = sum(1 for i in month_items if "PUSH" in i.settlement)
+        lost = sum(1 for i in month_items if "LOST" in i.settlement)
         wr = (won / (won + lost) * 100.0) if (won + lost) > 0 else 0.0
-        net_r = sum(BankrollStakeSizer.get_item_r_profit(i) for i in settled_singles)
-        return won, lost, wr, round(net_r, 2)
+        net_r = round(sum(BankrollStakeSizer.get_item_r_profit(i) for i in month_items), 2)
+        net_usd = round(net_r * r_usd, 2)
+        bankroll_usd = round(MONTHLY_STARTING_BANKROLL_USD + net_usd, 2)
+        mm_code = month_prefix.split("-")[1] if "-" in month_prefix else month_prefix
+        m_lbl = f"{cls.MONTH_NAMES_SHORT.get(mm_code, month_prefix)} {month_prefix[:4]}"
+        return {
+            "month_prefix": month_prefix,
+            "month_label": m_lbl,
+            "month_short": cls.MONTH_NAMES_SHORT.get(mm_code, month_prefix),
+            "won": won,
+            "push": push,
+            "lost": lost,
+            "wr": round(wr, 1),
+            "net_r": net_r,
+            "net_usd": net_usd,
+            "bankroll_usd": bankroll_usd,
+        }
 
+    @classmethod
+    def get_totals_summary_tuple(cls, up_to_date: Optional[str] = None) -> Tuple[int, int, float, float]:
+        md = cls.get_monthly_summary_details(up_to_date=up_to_date)
+        return md["won"], md["lost"], md["wr"], md["net_r"]
+
+    @classmethod
+    def format_monthly_closeout_report(cls, month_prefix: str) -> str:
+        r_usd = BankrollStakeSizer.get_unit_usd()
+        mm_code = month_prefix.split("-")[1] if "-" in month_prefix else month_prefix
+        m_lbl = f"{cls.MONTH_NAMES_SHORT.get(mm_code, month_prefix).upper()} {month_prefix[:4]}"
+        if month_prefix == "2026-11":
+            try:
+                recs, _ = PersonalStrategyBacktestAuditor.scrape_real_footybett_channel_singles()
+                nov_recs = [r for r in recs if str(r.get("date_str") or "").startswith("2026-11") and r.get("is_settled")]
+                if nov_recs:
+                    s_main = PersonalStrategyBacktestAuditor.summarize_records(nov_recs, "main", r_usd)
+                    s_safe = PersonalStrategyBacktestAuditor.summarize_records(nov_recs, "safe", r_usd)
+                    b_main = round(MONTHLY_STARTING_BANKROLL_USD + s_main["net_usd"], 2)
+                    b_safe = round(MONTHLY_STARTING_BANKROLL_USD + s_safe["net_usd"], 2)
+                    c_main = max(0.0, round(b_main - MONTHLY_STARTING_BANKROLL_USD, 2))
+                    c_safe = max(0.0, round(b_safe - MONTHLY_STARTING_BANKROLL_USD, 2))
+                    nm_s = f"+${s_main['net_usd']:.2f}" if s_main["net_usd"] >= 0 else f"-${abs(s_main['net_usd']):.2f}"
+                    ns_s = f"+${s_safe['net_usd']:.2f}" if s_safe["net_usd"] >= 0 else f"-${abs(s_safe['net_usd']):.2f}"
+                    winner_tag = "Safe Alternatives" if s_safe["net_usd"] > s_main["net_usd"] else "Main Bets"
+                    return "\n".join([
+                        f"🏁 {m_lbl} FINAL CLOSING & CASHOUT AUDIT — @Footybett",
+                        "────────────────────",
+                        "🏦 Starting Bankroll : $1,000.00 ($100/bet)",
+                        "",
+                        "1️⃣ 🎯 Only Main Bets Taken:",
+                        f"• Record  : {s_main['won']}W - {s_main['push']}R - {s_main['lost']}L ({s_main['wr_pct']:.1f}%)",
+                        f"• Net P&L : {nm_s} ({s_main['roi_pct']:+.1f}% ROI)",
+                        f"• Closing : ${b_main:,.2f} (Cashout: ${c_main:,.2f})",
+                        "",
+                        "2️⃣ 🛡️ Only Safe Alternatives Taken:",
+                        f"• Record  : {s_safe['won']}W - {s_safe['push']}R - {s_safe['lost']}L ({s_safe['wr_pct']:.1f}%)",
+                        f"• Net P&L : {ns_s} ({s_safe['roi_pct']:+.1f}% ROI)",
+                        f"• Closing : ${b_safe:,.2f} (Cashout: ${c_safe:,.2f})",
+                        "────────────────────",
+                        f"📌 November Takeaway: {winner_tag} protected capital better on draws & 1-goal margins.",
+                        "🔄 DECEMBER RESET ($1,000.00 Fresh Start): Starting December, every card gives ONE unified studied selection (automatically picking the safe cushion when draw/margin risk is elevated) with 100% real single-line settlement.",
+                    ])
+            except Exception as e_nov:
+                logger.warning("November scraped comparison fallback: %s", e_nov)
+
+        md = cls.get_monthly_summary_details(month_override=month_prefix)
+        net_s = f"+${md['net_usd']:.2f}" if md["net_usd"] >= 0 else f"-${abs(md['net_usd']):.2f}"
+        cashout_usd = max(0.0, round(md["bankroll_usd"] - MONTHLY_STARTING_BANKROLL_USD, 2))
+        p_seg = f" - {md['push']}R" if md["push"] > 0 else ""
+        return "\n".join([
+            f"🏁 {m_lbl} FINAL MONTHLY CLOSING & CASHOUT — @Footybett",
+            "────────────────────",
+            f"📈 Final {md['month_short']} Record : {md['won']}W{p_seg} - {md['lost']}L ({md['wr']:.1f}%)",
+            f"💵 Monthly Net P&L   : {net_s} (${r_usd:.0f}/bet)",
+            f"🏦 Closing Bankroll  : ${md['bankroll_usd']:,.2f} (Started at $1,000.00)",
+            f"💸 End-of-Month Cashout: ${cashout_usd:,.2f}",
+            "────────────────────",
+            "🔄 New Month Reset: Bankroll resets to $1,000.00 ($100/bet) for the new month!",
+        ])
     @classmethod
     def format_channel_bio(cls) -> str:
         """<= 255 chars for Telegram Channel Bio (`setChatDescription`)."""
@@ -9567,7 +9742,7 @@ class BetSlipCardFormatter:
             "────────────────────\n"
             "• Zero VIP & zero paid subscriptions — every daily pick and Full-Time result here is free.\n"
             f"• 🤝 Official Sportsbook Partner: {partner_link_tag('BC.Game')} ➔ {BCGAME_PARTNER_URL}\n\n"
-            f"🟢 Daily Singles (${r_usd:.0f} / 1 Unit): Quality-only plays (@ 1.68–2.04) verified across Racing Post, Sporting Life, Opta Analyst & ProTipster, with a 🛡️ Safe Alt line on every card. Only Singles count in our Official Record.\n"
+            f"🟢 Daily Singles (${r_usd:.0f} / 1 Unit • $1,000 Monthly Bankroll Reset): One clear studied selection per match (verified across Racing Post, Sporting Life, Opta Analyst, ProTipster & Kambi Syndicate) — automatically choosing refund-protected cushions (Draw No Bet / -1.0 / Over 2.0) when draw/margin risk exists, and direct value lines when conviction is strongest. Bankroll resets to $1,000.00 on the 1st of each month after end-of-month cashout.\n"
             "🎟️ Optional Combo & $5 Lotto: Low-stake side tickets tracked separately from Singles."
         )
 
@@ -9640,11 +9815,7 @@ class BetSlipCardFormatter:
         )
         ko_clean = re.sub(r"\s*\(In\s+[^)]+\)", "", (s.kickoff_str or "")).replace(" — Starting Soon", "").strip()
         kickoff_line = f"\n⏰ Kickoff  : {ko_clean}" if ko_clean else ""
-        eff_alt_raw = s.alt_bcgame_line or BankrollStakeSizer.build_guaranteed_safe_alt_line(
-            s.selection, s.market_type, h_bc, a_bc, None, s.odds
-        )
-        alt_disp = BankrollStakeSizer.format_safe_alt_display(eff_alt_raw)
-        alt_line = f"\n🛡️ Safe Alt : {alt_disp}" if alt_disp else ""
+        alt_line = ""
         stake_line = BankrollStakeSizer.format_stake_plan_line(1.0, s.odds, getattr(s, "stake_tier_label", "1R Play"))
         clean_why = clean_human_rationale(s.rationale)
         lg_clean = (s.match_context or "").split(" - ")[-1].strip()
@@ -9716,7 +9887,10 @@ class BetSlipCardFormatter:
                 f"🎯 {s.selection} @ {s.odds:.2f} ❌"
             )
 
-        # 3. Official Single Bet Result Card (Clean, scannable 4-line update)
+        # 3. Official Single Bet Result Card (Monthly $1,000 Bankroll Tracking & 100% Honest Single-Line Math)
+        md_c = cls.get_monthly_summary_details(up_to_date=eff_date)
+        p_seg = f" - {md_c['push']}R" if md_c["push"] > 0 else ""
+        rec_footer = f"📈 {md_c['month_short']} Record: {won}W{p_seg} - {lost}L ({wr:.0f}%) | {net_s_all} | Bankroll: ${md_c['bankroll_usd']:,.2f}"
         match_line = f"⚽ {s.team_home} vs {s.team_away} ➔ {s.score_str}"
 
         if "WON" in s.settlement:
@@ -9728,15 +9902,12 @@ class BetSlipCardFormatter:
                 "────────────────────\n"
                 f"{match_line}\n"
                 f"{bet_hit_line}\n"
-                f"📈 Singles Record: {won}W - {lost}L ({wr:.0f}%) | {net_s_all}"
+                f"{rec_footer}"
             )
         elif "PUSH" in s.settlement:
             if getattr(s, "settled_note", "") and any(w in s.settled_note.upper() for w in ("CANCELED", "POSTPONED", "UNPLAYED", "ABANDONED")):
                 push_target = f"🎯 {s.settled_note} ➖"
                 push_hdr = f"➖ MATCH CANCELED / POSTPONED — PUSH REFUND (${r_usd:.0f} Returned)"
-            elif getattr(s, "won_via_safe_alt", False) and getattr(s, "settled_note", ""):
-                push_target = f"🎯 {s.settled_note} ➖"
-                push_hdr = f"➖ SINGLE BET REFUNDED (${r_usd:.0f} Returned)"
             else:
                 push_target = f"🎯 {s.selection.split('➔')[-1].strip()} @ {s.odds:.2f} ➖ (Stake Refunded)"
                 push_hdr = f"➖ SINGLE BET REFUNDED (${r_usd:.0f} Returned)"
@@ -9745,16 +9916,18 @@ class BetSlipCardFormatter:
                 "────────────────────\n"
                 f"{match_line}\n"
                 f"{push_target}\n"
-                f"📈 Singles Record: {won}W - {lost}L ({wr:.0f}%) | {net_s_all}"
+                f"{rec_footer}"
             )
         else:
+            loss_r = abs(BankrollStakeSizer.get_item_r_profit(s))
+            loss_dlr = loss_r * r_usd
             autopsy_line = f"\n{s.loss_autopsy}" if s.loss_autopsy else ""
             return (
-                f"❌ SINGLE BET LOST (-${r_usd:.2f}) — @Footybett\n"
+                f"❌ SINGLE BET LOST (-${loss_dlr:.2f}) — @Footybett\n"
                 "────────────────────\n"
                 f"{match_line}\n"
                 f"🎯 {s.selection.split('➔')[-1].strip()} @ {s.odds:.2f} ❌{autopsy_line}\n"
-                f"📈 Singles Record: {won}W - {lost}L ({wr:.0f}%) | {net_s_all}"
+                f"{rec_footer}"
             )
 
     @classmethod
@@ -9805,7 +9978,8 @@ class BetSlipCardFormatter:
                 else:
                     lines.append(f"{idx}. ✅ {label}{sc_tag} ➔ {s.selection} @ {s.odds:.2f} (+${p_r * r_usd:.2f})")
             elif "LOST" in s.settlement:
-                lines.append(f"{idx}. ❌ {label}{sc_tag} ➔ {s.selection} @ {s.odds:.2f} (-${r_usd:.2f})")
+                l_dlr = abs(BankrollStakeSizer.get_item_r_profit(s)) * r_usd
+                lines.append(f"{idx}. ❌ {label}{sc_tag} ➔ {s.selection} @ {s.odds:.2f} (-${l_dlr:.2f})")
             else:
                 if getattr(s, "settled_note", "") and any(w in s.settled_note.upper() for w in ("CANCELED", "POSTPONED", "UNPLAYED", "ABANDONED")):
                     lines.append(f"{idx}. ➖ {label} (Canceled/Postponed 24h+) ➔ Push / Stake Refunded ($0.00)")
@@ -9834,14 +10008,17 @@ class BetSlipCardFormatter:
                 else:
                     lines.append(f"• $5 Mega Lotto ({lc.odds:.2f}x) : ⏳ PENDING")
 
+        md_eod = cls.get_monthly_summary_details(up_to_date=target_date)
         d_net_dlr = d_net_r * r_usd
         d_net_str = f"+${d_net_dlr:.2f}" if d_net_dlr >= 0 else f"-${abs(d_net_dlr):.2f}"
         all_net_dlr = net_all_r * r_usd
         all_net_str = f"+${all_net_dlr:.2f}" if all_net_dlr >= 0 else f"-${abs(all_net_dlr):.2f}"
+        mp_seg = f" - {md_eod['push']}R" if md_eod["push"] > 0 else ""
         lines.extend([
             "────────────────────",
             f"📅 Today's Singles  : {d_won}W" + (f" - {d_push}R" if d_push > 0 else "") + f" - {d_lost}L ({d_net_str})",
-            f"📈 Official Record  : {won_all}W - {lost_all}L ({wr_all:.1f}%) | {all_net_str} (${r_usd:.0f}/bet)"
+            f"📈 {md_eod['month_short']} Record      : {won_all}W{mp_seg} - {lost_all}L ({wr_all:.1f}%) | {all_net_str}",
+            f"🏦 {md_eod['month_short']} Bankroll    : ${md_eod['bankroll_usd']:,.2f} (Started Month at $1,000.00)"
         ])
         return "\n".join(lines)
 
@@ -13368,6 +13545,134 @@ class TelegramBotClient:
             logger.info("Channel cleanup summary: scanned=%d deleted=%d edited=%d", len(posts), deleted_cnt, edited_cnt)
             return report
 
+    def maybe_post_monthly_closeout_on_new_month(self, active_date: str) -> None:
+        if not active_date or len(active_date) < 7:
+            return
+        cur_month = active_date[:7]
+        if cur_month <= "2026-12":
+            return
+        prev_day_first = shift_date_str(f"{cur_month}-01", -1)
+        prev_month = prev_day_first[:7]
+        lock_k = f"monthly_closeout_posted:{prev_month}"
+        if DailyLedgerManager.is_locked_in_channel(lock_k):
+            return
+        all_items = DailyLedgerManager.load_all_history_items()
+        prev_singles = [
+            it for it in all_items.values()
+            if it.is_approved and not BankrollStakeSizer.is_optional_combo_or_lotto(it)
+            and it.date_str.startswith(prev_month)
+            and (it.published_to_channel or int(getattr(it, "channel_message_id", 0) or 0) > 1)
+        ]
+        if not prev_singles or any(it.settlement == "PENDING" for it in prev_singles):
+            return
+        msg_txt = BetSlipCardFormatter.format_monthly_closeout_report(prev_month)
+        mid = self.send_message(PUBLISH_CHANNEL_ID, msg_txt, remove_kb=False)
+        if mid:
+            DailyLedgerManager.mark_locked_in_channel(lock_k)
+            logger.info("Posted %s final monthly closeout report (msg_id=%s)", prev_month, mid)
+
+    def run_one_time_v51_0_november_closeout_and_december_honest_reset(self) -> None:
+        """
+        v51.0 One-Time Upgrade:
+        1. Computes & posts the Final November 2026 (`2026-11`) Main Bets vs Safe Alternatives Closing & Cashout Audit!
+        2. Re-grades December (`2026-12-01`..`2026-12-05`) Singles strictly on their actual printed `🎯 Selection`
+           (converting fake `Safe Alt Refund` bailouts on lost `1x2`/`-1.5` main bets into honest `LOST ❌`),
+           and updates recent EOD recaps in-place with the honest December Monthly Record & $1,000 Bankroll!
+        3. Removes any unstarted pre-kickoff `2026-12-06` old 2-option drafts/posts so today's Sunday slate posts
+           cleanly in the new 1-Selection + Monthly $1,000 Bankroll format!
+        """
+        if DailyLedgerManager.is_locked_in_channel("v51_0_nov_closeout_and_dec_honest_done"):
+            return
+        with self.channel_publish_lock:
+            # A. Finalize & publish November 2026 Closeout Summary once
+            if not DailyLedgerManager.is_locked_in_channel("monthly_closeout_posted:2026-11"):
+                nov_report = BetSlipCardFormatter.format_monthly_closeout_report("2026-11")
+                logger.info("NOVEMBER 2026 FINAL AUDIT: %s", nov_report)
+                nov_mid = self.send_message(PUBLISH_CHANNEL_ID, nov_report, remove_kb=False)
+                for sub_cid in list(load_json_set(SUBSCRIBERS_FILE)):
+                    if isinstance(sub_cid, int) and sub_cid > 0 and self.is_channel_admin(sub_cid):
+                        try:
+                            self.send_message(sub_cid, nov_report, remove_kb=True)
+                        except Exception:
+                            pass
+                if nov_mid:
+                    DailyLedgerManager.mark_locked_in_channel("monthly_closeout_posted:2026-11")
+
+            # B. Re-grade December 2026 settled Singles strictly on actual `selection` (remove fake Safe Alt Refund bailouts)
+            all_items = DailyLedgerManager.load_all_history_items()
+            eod_map = load_json_dict(EOD_MESSAGE_IDS_FILE)
+            regraded_cnt = 0
+            touched_dates: Set[str] = set()
+            for fk, it in all_items.items():
+                if not it.date_str.startswith("2026-12") or BankrollStakeSizer.is_optional_combo_or_lotto(it):
+                    continue
+                if getattr(it, "won_via_safe_alt", False) or "Safe Alt Refund" in str(getattr(it, "settled_note", "") or ""):
+                    m_sc = re.search(r"(\d+)\s*-\s*(\d+)", str(it.score_str or ""))
+                    if m_sc:
+                        gh_r, ga_r = int(m_sc.group(1)), int(m_sc.group(2))
+                        _, _, cn_r = PersonalStrategyBacktestAuditor._extract_ledger_score_corners(it)
+                        true_res = LiveSportsbookAndStatsAPI.grade_single_condition(
+                            it.market_type, it.selection, it.line, gh_r, ga_r, True,
+                            it.team_home, it.team_away, tot_corners=cn_r
+                        )
+                        it.won_via_safe_alt = False
+                        it.settled_note = ""
+                        it.settlement = true_res
+                        it.settled_odds = it.odds if "WON" in true_res else (1.0 if "PUSH" in true_res else 0.0)
+                        regraded_cnt += 1
+                        touched_dates.add(it.date_str)
+
+            # C. Remove any unstarted pre-kickoff 2026-12-06 old 2-option items so Sunday builds in 1-Selection format
+            now_ep = datetime.datetime.now(datetime.timezone.utc).timestamp()
+            dec6_items = {fk: it for fk, it in all_items.items() if it.date_str == "2026-12-06"}
+            if dec6_items:
+                started_dec6 = any(
+                    (float(getattr(it, "kickoff_epoch", 0.0) or 0.0) > 0 and float(it.kickoff_epoch) <= now_ep)
+                    or str(getattr(it, "settlement", "PENDING") or "PENDING") != "PENDING"
+                    for it in dec6_items.values()
+                )
+                if not started_dec6:
+                    for fk6, it6 in dec6_items.items():
+                        for mid_attr in ("channel_message_id", "result_message_id"):
+                            mid6 = int(getattr(it6, mid_attr, 0) or 0)
+                            if mid6 > 1:
+                                DailyLedgerManager.mark_locked_in_channel(f"purged_msg:{mid6}")
+                                try:
+                                    self.delete_message(PUBLISH_CHANNEL_ID, mid6)
+                                except Exception:
+                                    pass
+                        all_items.pop(fk6, None)
+                        DailyLedgerManager.unlock_in_channel(f"pick:{fk6}")
+                        DailyLedgerManager.unlock_in_channel(f"result:{fk6}")
+                    DailyLedgerManager.unlock_in_channel("daily_batch_locked_v26:2026-12-06")
+                    DailyLedgerManager.unlock_in_channel("daily_lotto_locked_v32:2026-12-06")
+
+            DailyLedgerManager.save_all_items(all_items)
+
+            # Edit recent December EOD & Result cards in-place so the channel displays the honest December Monthly Record & $1,000 Bankroll!
+            for d_ed in sorted(touched_dates | {"2026-12-04", "2026-12-05"}):
+                for it_ed in all_items.values():
+                    if it_ed.date_str == d_ed and not BankrollStakeSizer.is_optional_combo_or_lotto(it_ed):
+                        rmid_ed = int(getattr(it_ed, "result_message_id", 0) or 0)
+                        if rmid_ed > 1 and d_ed >= "2026-12-04":
+                            try:
+                                self.edit_message(PUBLISH_CHANNEL_ID, rmid_ed, BetSlipCardFormatter.format_closed_bet_card(it_ed, up_to_date=d_ed))
+                            except Exception:
+                                pass
+                eod_mid_ed = int(eod_map.get(d_ed) or 0)
+                if eod_mid_ed > 1:
+                    try:
+                        self.edit_message(PUBLISH_CHANNEL_ID, eod_mid_ed, BetSlipCardFormatter.format_end_of_day_channel_recap(d_ed))
+                    except Exception:
+                        pass
+
+            md_dec = BetSlipCardFormatter.get_monthly_summary_details(up_to_date="2026-12-05", month_override="2026-12")
+            logger.info(
+                "v51.0 honest December reset complete: regraded=%d fake-alt-refunds -> Dec Record: %dW-%dR-%dL (%+.2f USD | Bankroll: $%.2f)",
+                regraded_cnt, md_dec["won"], md_dec["push"], md_dec["lost"], md_dec["net_usd"], md_dec["bankroll_usd"]
+            )
+            DailyLedgerManager.mark_locked_in_channel("v51_0_nov_closeout_and_dec_honest_done")
+
     def run_one_time_v50_4_dec4_main_league_refresh(self) -> None:
         """
         v50.4 One-Time Pre-Kickoff Upgrade (runs strictly ONCE):
@@ -13746,6 +14051,10 @@ class TelegramBotClient:
                             DailyLedgerManager.mark_locked_in_channel(f"{eod_lock_key}:{recap_hash}")
                             time.sleep(1.0)
 
+            try:
+                self.maybe_post_monthly_closeout_on_new_month(active_date)
+            except Exception as e_mc:
+                logger.warning("Monthly closeout check warning: %s", e_mc)
             return published_count
 
     def get_updates(self, offset: Optional[int] = None) -> List[Dict[str, Any]]:
@@ -13763,7 +14072,7 @@ class TelegramBotClient:
             return []
 
     def background_worker_loop(self):
-        logger.info("Footybett v50.7 Persistent BC.Game Odds Cache + Live Corners/Away-HC + Main-Men-Leagues started...")
+        logger.info("Footybett v51.0 Unified Single-Pick + Monthly $1,000 Reset + Honest Grading + Top-Flight Cups started...")
         time.sleep(3)
         if not DailyLedgerManager.is_locked_in_channel("clean_bottom_kb_v44_done"):
             try:
@@ -13791,6 +14100,10 @@ class TelegramBotClient:
             self.run_one_time_v50_4_dec4_main_league_refresh()
         except Exception as v504_err:
             logger.error("v50.4 one-time dec4 refresh error: %s", v504_err)
+        try:
+            self.run_one_time_v51_0_november_closeout_and_december_honest_reset()
+        except Exception as v510_err:
+            logger.error("v51.0 november closeout / dec honest reset error: %s", v510_err)
         while True:
             try:
                 self.sync_and_publish_to_footybett()
@@ -13824,7 +14137,7 @@ class TelegramBotClient:
         watcher_thread = threading.Thread(target=self.background_worker_loop, daemon=True)
         watcher_thread.start()
 
-        logger.info("Bot listener running (v50.7 Persistent Odds Cache + Live Corners/Away-HC + Main-Men-Leagues)...")
+        logger.info("Bot listener running (v51.0 One-Selection Cards + Monthly $1,000 Bankroll + Honest Settlement)...")
         offset = None
 
         while True:
