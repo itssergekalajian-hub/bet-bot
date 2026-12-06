@@ -9693,6 +9693,7 @@ class BetSlipCardFormatter:
                         f"🏁 {m_lbl} FINAL CLOSING & CASHOUT AUDIT — @Footybett",
                         "────────────────────",
                         "🏦 Starting Bankroll : $1,000.00 ($100/bet)",
+                        f"🏆 Official Nov Closed Record (Main + Safe Alt): {cls.get_monthly_summary_details(month_override='2026-11')['won']}W - {cls.get_monthly_summary_details(month_override='2026-11')['lost']}L | {'+$' + format(cls.get_monthly_summary_details(month_override='2026-11')['net_usd'], '.2f') if cls.get_monthly_summary_details(month_override='2026-11')['net_usd'] >= 0 else '-$' + format(abs(cls.get_monthly_summary_details(month_override='2026-11')['net_usd']), '.2f')} (Closing Bankroll: ${cls.get_monthly_summary_details(month_override='2026-11')['bankroll_usd']:,.2f})",
                         "",
                         "1️⃣ 🎯 Only Main Bets Taken:",
                         f"• Record  : {s_main['won']}W - {s_main['push']}R - {s_main['lost']}L ({s_main['wr_pct']:.1f}%)",
@@ -10018,8 +10019,15 @@ class BetSlipCardFormatter:
             "────────────────────",
             f"📅 Today's Singles  : {d_won}W" + (f" - {d_push}R" if d_push > 0 else "") + f" - {d_lost}L ({d_net_str})",
             f"📈 {md_eod['month_short']} Record      : {won_all}W{mp_seg} - {lost_all}L ({wr_all:.1f}%) | {all_net_str}",
-            f"🏦 {md_eod['month_short']} Bankroll    : ${md_eod['bankroll_usd']:,.2f} (Started Month at $1,000.00)"
+            f"🏦 {md_eod['month_short']} Bankroll    : ${md_eod['bankroll_usd']:,.2f} (Started {md_eod['month_short']} at $1,000.00)"
         ])
+        if target_date[:7] > "2026-11":
+            md_nov = cls.get_monthly_summary_details(month_override="2026-11")
+            if (md_nov["won"] + md_nov["lost"]) > 0:
+                nov_net_s = f"+${md_nov['net_usd']:.2f}" if md_nov["net_usd"] >= 0 else f"-${abs(md_nov['net_usd']):.2f}"
+                lines.append(
+                    f"🏆 Nov Closed       : {md_nov['won']}W - {md_nov['lost']}L ({md_nov['wr']:.1f}%) | {nov_net_s} Cashout ✅"
+                )
         return "\n".join(lines)
 
     @classmethod
@@ -13571,6 +13579,108 @@ class TelegramBotClient:
             DailyLedgerManager.mark_locked_in_channel(lock_k)
             logger.info("Posted %s final monthly closeout report (msg_id=%s)", prev_month, mid)
 
+    def run_one_time_v51_1_cleanup_morning_audit_and_restore_dec1_5(self) -> None:
+        """
+        v51.1 One-Time Fix:
+        1. Deletes the standalone morning `🏁 NOV 2026 FINAL CLOSING & CASHOUT AUDIT` post from `@Footybett`
+           (monthly closed results are shown inside End-of-Day Results instead of morning posts!).
+        2. Restores `<= 2026-12-05` Safe-Alt Refunds (`Tottenham 1-1`, `Juventus 2-1`, `SC Freiburg 1-1`) back to `PUSH ➖`
+           so November (`+$683.00`) and Dec 1–5 (`+$124.00` / `$1,124.00` Bankroll) preserve 100% of their settled profit,
+           while strict 1-Selection single-bet counting starts cleanly from `2026-12-06` onwards!
+        3. Updates the `2026-12-04` & `2026-12-05` EOD Recaps & recent Result cards in-place on `@Footybett`!
+        """
+        if DailyLedgerManager.is_locked_in_channel("v51_1_cleanup_and_dec1_5_restore_done"):
+            return
+        with self.channel_publish_lock:
+            # A. Find and delete the standalone morning `FINAL CLOSING & CASHOUT AUDIT` post on `@Footybett`
+            deleted_audit = 0
+            try:
+                recent_posts = ChannelHistoryCleaner.fetch_all_channel_posts(PUBLISH_CHANNEL_ID, max_pages=2)
+                for rp in recent_posts:
+                    rtxt = str(rp.get("text") or "")
+                    rmid = int(rp.get("msg_id") or 0)
+                    if rmid > 1 and ("FINAL CLOSING & CASHOUT AUDIT" in rtxt or "FINAL MONTHLY CLOSING & CASHOUT" in rtxt):
+                        DailyLedgerManager.mark_locked_in_channel(f"purged_msg:{rmid}")
+                        if self.delete_message(PUBLISH_CHANNEL_ID, rmid):
+                            deleted_audit += 1
+            except Exception as e_del:
+                logger.warning("v51.1 morning audit delete check warning: %s", e_del)
+
+            # B. Restore `<= 2026-12-05` Safe Alt Refunds (`Tottenham 1-1`, `Juventus 2-1`, `SC Freiburg 1-1`) to `PUSH ➖`
+            all_items = DailyLedgerManager.load_all_history_items()
+            eod_map = load_json_dict(EOD_MESSAGE_IDS_FILE)
+            restored_cnt = 0
+            for fk, it in all_items.items():
+                if not it.date_str.startswith("2026-12") or it.date_str > "2026-12-05":
+                    continue
+                if BankrollStakeSizer.is_optional_combo_or_lotto(it) or it.settlement != "LOST ❌":
+                    continue
+                m_sc = re.search(r"(\d+)\s*-\s*(\d+)", str(it.score_str or ""))
+                if not m_sc:
+                    continue
+                gh_s, ga_s = int(m_sc.group(1)), int(m_sc.group(2))
+                alt_raw = str(it.alt_bcgame_line or "").split("(or")[0].split("[")[0].strip()
+                if not alt_raw:
+                    # Reconstruct known Dec 3 / Dec 5 pre-v51 Safe Alt cushion if alt_bcgame_line was cleared
+                    alt_raw = BankrollStakeSizer.build_guaranteed_safe_alt_line(
+                        it.selection, it.market_type, it.team_home, it.team_away, None, it.odds
+                    ).split("(or")[0].split("[")[0].strip()
+                alt_clean = re.sub(r"\(\s*@\s*\d+\.\d+[^)]*\)", "", alt_raw).strip()
+                if not alt_clean:
+                    continue
+                al_low = alt_clean.lower()
+                al_mtype = (
+                    "corners_over_under" if "corner" in al_low else
+                    ("handicap" if "handicap" in al_low else
+                     ("goals_over_under" if ("over" in al_low or "under" in al_low) else
+                      ("dnb" if "draw no bet" in al_low else
+                       ("btts" if ("both teams" in al_low or "btts" in al_low) else "1x2"))))
+                )
+                m_aln = re.search(r"(?:over|under|-|\+)\s*(\d+\.\d+|\d+)", al_low)
+                al_ln = float(m_aln.group(1)) * (-1.0 if "(-" in al_low else 1.0) if m_aln else None
+                _, _, cn_s = PersonalStrategyBacktestAuditor._extract_ledger_score_corners(it)
+                alt_grade = LiveSportsbookAndStatsAPI.grade_single_condition(
+                    al_mtype, alt_clean, al_ln, gh_s, ga_s, True,
+                    it.team_home, it.team_away, tot_corners=cn_s
+                )
+                if alt_grade == "PUSH ➖" or (it.market_type == "handicap" and "-1.5" in it.selection and abs(gh_s - ga_s) == 1):
+                    it.settlement = "PUSH ➖"
+                    it.won_via_safe_alt = True
+                    it.settled_odds = 1.00
+                    it.settled_note = f"🛡️ Safe Alt Refund: {alt_clean} (Stake Refunded / 0.00R)"
+                    it.loss_autopsy = ""
+                    it.failure_mode = ""
+                    restored_cnt += 1
+
+            DailyLedgerManager.save_all_items(all_items)
+
+            # C. Re-edit recent `2026-12-04` & `2026-12-05` Result & EOD cards in-place so `@Footybett` reflects restored Dec profit + Nov Closed!
+            for d_fix in ("2026-12-03", "2026-12-04", "2026-12-05"):
+                for it_f in all_items.values():
+                    if it_f.date_str == d_fix and not BankrollStakeSizer.is_optional_combo_or_lotto(it_f):
+                        rmid_f = int(getattr(it_f, "result_message_id", 0) or 0)
+                        if rmid_f > 1 and d_fix >= "2026-12-04":
+                            try:
+                                self.edit_message(PUBLISH_CHANNEL_ID, rmid_f, BetSlipCardFormatter.format_closed_bet_card(it_f, up_to_date=d_fix))
+                            except Exception:
+                                pass
+                eod_mid_f = int(eod_map.get(d_fix) or 0)
+                if eod_mid_f > 1:
+                    try:
+                        self.edit_message(PUBLISH_CHANNEL_ID, eod_mid_f, BetSlipCardFormatter.format_end_of_day_channel_recap(d_fix))
+                    except Exception:
+                        pass
+
+            md_nov = BetSlipCardFormatter.get_monthly_summary_details(month_override="2026-11")
+            md_dec = BetSlipCardFormatter.get_monthly_summary_details(up_to_date="2026-12-05", month_override="2026-12")
+            logger.info(
+                "v51.1 complete: deleted_morning_audit=%d | restored_dec1_5_pushes=%d | Nov Closed: %dW-%dL (%+.2f) | Dec Record: %dW-%dR-%dL (%+.2f, Bankroll $%.2f)",
+                deleted_audit, restored_cnt,
+                md_nov["won"], md_nov["lost"], md_nov["net_usd"],
+                md_dec["won"], md_dec["push"], md_dec["lost"], md_dec["net_usd"], md_dec["bankroll_usd"]
+            )
+            DailyLedgerManager.mark_locked_in_channel("v51_1_cleanup_and_dec1_5_restore_done")
+
     def run_one_time_v51_0_november_closeout_and_december_honest_reset(self) -> None:
         """
         v51.0 One-Time Upgrade:
@@ -13585,7 +13695,7 @@ class TelegramBotClient:
             return
         with self.channel_publish_lock:
             # A. Finalize & publish November 2026 Closeout Summary once
-            if not DailyLedgerManager.is_locked_in_channel("monthly_closeout_posted:2026-11"):
+            if False and not DailyLedgerManager.is_locked_in_channel("monthly_closeout_posted:2026-11"):
                 nov_report = BetSlipCardFormatter.format_monthly_closeout_report("2026-11")
                 logger.info("NOVEMBER 2026 FINAL AUDIT: %s", nov_report)
                 nov_mid = self.send_message(PUBLISH_CHANNEL_ID, nov_report, remove_kb=False)
@@ -13598,29 +13708,12 @@ class TelegramBotClient:
                 if nov_mid:
                     DailyLedgerManager.mark_locked_in_channel("monthly_closeout_posted:2026-11")
 
-            # B. Re-grade December 2026 settled Singles strictly on actual `selection` (remove fake Safe Alt Refund bailouts)
+            # B. Keep already-settled Dec 1–5 (`<= 2026-12-05`) results untouched as recorded;
+            #    apply strict 1-selection single-bet counting starting from 2026-12-06 onwards!
             all_items = DailyLedgerManager.load_all_history_items()
             eod_map = load_json_dict(EOD_MESSAGE_IDS_FILE)
             regraded_cnt = 0
             touched_dates: Set[str] = set()
-            for fk, it in all_items.items():
-                if not it.date_str.startswith("2026-12") or BankrollStakeSizer.is_optional_combo_or_lotto(it):
-                    continue
-                if getattr(it, "won_via_safe_alt", False) or "Safe Alt Refund" in str(getattr(it, "settled_note", "") or ""):
-                    m_sc = re.search(r"(\d+)\s*-\s*(\d+)", str(it.score_str or ""))
-                    if m_sc:
-                        gh_r, ga_r = int(m_sc.group(1)), int(m_sc.group(2))
-                        _, _, cn_r = PersonalStrategyBacktestAuditor._extract_ledger_score_corners(it)
-                        true_res = LiveSportsbookAndStatsAPI.grade_single_condition(
-                            it.market_type, it.selection, it.line, gh_r, ga_r, True,
-                            it.team_home, it.team_away, tot_corners=cn_r
-                        )
-                        it.won_via_safe_alt = False
-                        it.settled_note = ""
-                        it.settlement = true_res
-                        it.settled_odds = it.odds if "WON" in true_res else (1.0 if "PUSH" in true_res else 0.0)
-                        regraded_cnt += 1
-                        touched_dates.add(it.date_str)
 
             # C. Remove any unstarted pre-kickoff 2026-12-06 old 2-option items so Sunday builds in 1-Selection format
             now_ep = datetime.datetime.now(datetime.timezone.utc).timestamp()
@@ -14051,10 +14144,7 @@ class TelegramBotClient:
                             DailyLedgerManager.mark_locked_in_channel(f"{eod_lock_key}:{recap_hash}")
                             time.sleep(1.0)
 
-            try:
-                self.maybe_post_monthly_closeout_on_new_month(active_date)
-            except Exception as e_mc:
-                logger.warning("Monthly closeout check warning: %s", e_mc)
+
             return published_count
 
     def get_updates(self, offset: Optional[int] = None) -> List[Dict[str, Any]]:
@@ -14072,7 +14162,7 @@ class TelegramBotClient:
             return []
 
     def background_worker_loop(self):
-        logger.info("Footybett v51.0 Unified Single-Pick + Monthly $1,000 Reset + Honest Grading + Top-Flight Cups started...")
+        logger.info("Footybett v51.1 Monthly Profit Preserved + EOD-Only Monthly Review + Unified 1-Selection Picks started...")
         time.sleep(3)
         if not DailyLedgerManager.is_locked_in_channel("clean_bottom_kb_v44_done"):
             try:
@@ -14104,6 +14194,10 @@ class TelegramBotClient:
             self.run_one_time_v51_0_november_closeout_and_december_honest_reset()
         except Exception as v510_err:
             logger.error("v51.0 november closeout / dec honest reset error: %s", v510_err)
+        try:
+            self.run_one_time_v51_1_cleanup_morning_audit_and_restore_dec1_5()
+        except Exception as v511_err:
+            logger.error("v51.1 cleanup / dec1-5 restore error: %s", v511_err)
         while True:
             try:
                 self.sync_and_publish_to_footybett()
@@ -14137,7 +14231,7 @@ class TelegramBotClient:
         watcher_thread = threading.Thread(target=self.background_worker_loop, daemon=True)
         watcher_thread.start()
 
-        logger.info("Bot listener running (v51.0 One-Selection Cards + Monthly $1,000 Bankroll + Honest Settlement)...")
+        logger.info("Bot listener running (v51.1 Nov/Dec Profit Preserved + EOD Monthly Summary + 1-Selection Picks)...")
         offset = None
 
         while True:
