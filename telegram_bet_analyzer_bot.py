@@ -126,9 +126,10 @@ MIN_SINGLE_ODDS = 1.42
 MIN_AGGRESSIVE_LINE_ODDS = 1.65
 MAX_DAILY_SINGLES = 4
 
-MIN_HOURS_BEFORE_KICKOFF = 0.25
-IDEAL_MAX_HOURS_BEFORE_KICKOFF = 16.5
-ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF = 20.5
+MIN_HOURS_BEFORE_KICKOFF = 0.35
+IDEAL_MAX_HOURS_BEFORE_KICKOFF = 6.5
+ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF = 8.5
+FORCE_PUBLISH_MAX_HOURS_BEFORE_KICKOFF = 16.5
 
 TIER1_PRIORITY_LEAGUE_SLUGS = {
     "uefa.champions", "uefa.europa", "uefa.europa.conf", "uefa.nations",
@@ -3219,6 +3220,16 @@ class LiveSportsbookAndStatsAPI:
         a_form = (away_c.get("form") or "").upper()
         h_rec = home_c.get("records", [{}])[0].get("summary", "") if home_c.get("records") else ""
         a_rec = away_c.get("records", [{}])[0].get("summary", "") if away_c.get("records") else ""
+        h_venue_rec = ""
+        for _rc in (home_c.get("records") or []):
+            if isinstance(_rc, dict) and str(_rc.get("type") or _rc.get("name") or "").strip().lower() == "home":
+                h_venue_rec = str(_rc.get("summary") or _rc.get("displayValue") or "").strip()
+                break
+        a_venue_rec = ""
+        for _rc in (away_c.get("records") or []):
+            if isinstance(_rc, dict) and str(_rc.get("type") or _rc.get("name") or "").strip().lower() in ("road", "away"):
+                a_venue_rec = str(_rc.get("summary") or _rc.get("displayValue") or "").strip()
+                break
 
         status_obj = comp.get("status", {}) or ev.get("status", {})
         st_type = status_obj.get("type", {})
@@ -3349,6 +3360,8 @@ class LiveSportsbookAndStatsAPI:
             "away_form": a_form,
             "home_record": h_rec,
             "away_record": a_rec,
+            "home_venue_record": h_venue_rec,
+            "away_venue_record": a_venue_rec,
             "league_name": default_league_title,
             "league_slug": default_slug,
             "bookmaker": "BC.Game",
@@ -6812,8 +6825,22 @@ class ExternalAnalyticsCollector:
             "has_deep_stats": False,
             "h_gf_avg": 0.0, "h_ga_avg": 0.0,
             "a_gf_avg": 0.0, "a_ga_avg": 0.0,
+            "h_venue_gf_avg": 0.0, "h_venue_ga_avg": 0.0,
+            "a_venue_gf_avg": 0.0, "a_venue_ga_avg": 0.0,
             "h_form_str": "", "a_form_str": "",
+            "h_venue_form_str": "", "a_venue_form_str": "",
             "h_record_str": "", "a_record_str": "",
+            "h_venue_record_str": "", "a_venue_record_str": "",
+            "h_injuries_out": 0, "a_injuries_out": 0,
+            "h_key_spine_out": 0, "a_key_spine_out": 0,
+            "h_out_players": [], "a_out_players": [],
+            "lineups_confirmed": False,
+            "venue_name": "",
+            "is_artificial_turf": False,
+            "severe_weather": False,
+            "weather_desc": "",
+            "home_steam_drift": 0.0,
+            "away_steam_drift": 0.0,
             "pickcenter_odds": {},
             "h2h_avg_goals": 0.0,
             "spi_home_prob": 0.0, "spi_away_prob": 0.0,
@@ -6853,57 +6880,75 @@ class ExternalAnalyticsCollector:
                 total_tracked_games = 0
                 scorelines_seen: List[str] = []
 
-                # 2. Extract Last-5 Actual Goals Scored/Conceded & Goal Ceiling from boxscore.form
+                # 2. Extract Last-5 Actual Goals Scored/Conceded, Venue Home/Away Splits & Goal Ceiling from boxscore.form
                 form_list = data.get("boxscore", {}).get("form", [])
                 if len(form_list) >= 2:
                     for idx, prefix in [(0, "h"), (1, "a")]:
                         events = form_list[idx].get("events", [])
+                        tm_form_id = str(((form_list[idx].get("team") or {}).get("id")) or "")
                         gf_tot, ga_tot, cnt = 0, 0, 0
+                        vgf_tot, vga_tot, vcnt = 0, 0, 0
                         form_chars: List[str] = []
-                        for ev_item in events[:5]:
+                        vform_chars: List[str] = []
+                        for ev_pos, ev_item in enumerate(events[:10]):
                             sc_str = str(ev_item.get("score", "") or "")
                             if not sc_str and ev_item.get("homeTeamScore") is not None and ev_item.get("awayTeamScore") is not None:
                                 sc_str = f"{ev_item.get('homeTeamScore')} - {ev_item.get('awayTeamScore')}"
                             res_ch = str(ev_item.get("gameResult", "")).strip().upper()
-                            if res_ch in ("W", "D", "L"):
+                            at_vs = str(ev_item.get("atVs") or "").strip().lower()
+                            ev_hid = str(ev_item.get("homeTeamId") or "")
+                            ev_aid = str(ev_item.get("awayTeamId") or "")
+                            is_same_venue_role = (
+                                (prefix == "h" and (at_vs in ("vs", "vs.", "v") or (tm_form_id and ev_hid == tm_form_id)))
+                                or (prefix == "a" and (at_vs in ("@", "at") or (tm_form_id and ev_aid == tm_form_id)))
+                            )
+                            if ev_pos < 5 and res_ch in ("W", "D", "L"):
                                 form_chars.append(res_ch)
+                            if is_same_venue_role and res_ch in ("W", "D", "L") and len(vform_chars) < 5:
+                                vform_chars.append(res_ch)
                             m_sc = re.search(r"(\d+)\s*-\s*(\d+)", sc_str)
                             if m_sc:
                                 g1, g2 = int(m_sc.group(1)), int(m_sc.group(2))
-                                tot_g = g1 + g2
-                                max_goals_seen = max(max_goals_seen, tot_g)
-                                if tot_g >= 4:
-                                    cnt_4plus += 1
-                                if tot_g >= 3:
-                                    cnt_3plus += 1
-                                if g1 >= 1 and g2 >= 1:
-                                    btts_hits += 1
-                                total_tracked_games += 1
-                                scorelines_seen.append(f"{g1}-{g2}")
                                 if res_ch == "W":
-                                    gf_tot += max(g1, g2)
-                                    ga_tot += min(g1, g2)
+                                    tm_gf, tm_ga = max(g1, g2), min(g1, g2)
                                 elif res_ch == "L":
-                                    gf_tot += min(g1, g2)
-                                    ga_tot += max(g1, g2)
-                                elif g1 == g2:
-                                    gf_tot += g1
-                                    ga_tot += g2
-                                    if res_ch not in ("W", "D", "L"):
-                                        form_chars.append("D")
+                                    tm_gf, tm_ga = min(g1, g2), max(g1, g2)
                                 else:
-                                    gf_tot += g1
-                                    ga_tot += g2
-                                cnt += 1
+                                    tm_gf, tm_ga = g1, g2
+                                if ev_pos < 5:
+                                    tot_g = g1 + g2
+                                    max_goals_seen = max(max_goals_seen, tot_g)
+                                    if tot_g >= 4:
+                                        cnt_4plus += 1
+                                    if tot_g >= 3:
+                                        cnt_3plus += 1
+                                    if g1 >= 1 and g2 >= 1:
+                                        btts_hits += 1
+                                    total_tracked_games += 1
+                                    scorelines_seen.append(f"{g1}-{g2}")
+                                    if g1 == g2 and res_ch not in ("W", "D", "L"):
+                                        form_chars.append("D")
+                                    gf_tot += tm_gf
+                                    ga_tot += tm_ga
+                                    cnt += 1
+                                if is_same_venue_role and vcnt < 5:
+                                    vgf_tot += tm_gf
+                                    vga_tot += tm_ga
+                                    vcnt += 1
                         if form_chars:
                             # ESPN lists most-recent first; reverse so `[-5:]` ends with latest match
                             default_res[f"{prefix}_form_str"] = "".join(reversed(form_chars[:5]))
                             if len(form_chars) >= 3:
                                 default_res["has_deep_stats"] = True
+                        if vform_chars:
+                            default_res[f"{prefix}_venue_form_str"] = "".join(reversed(vform_chars[:5]))
                         if cnt > 0:
                             default_res[f"{prefix}_gf_avg"] = round(gf_tot / cnt, 2)
                             default_res[f"{prefix}_ga_avg"] = round(ga_tot / cnt, 2)
                             default_res["has_deep_stats"] = True
+                        if vcnt >= 2:
+                            default_res[f"{prefix}_venue_gf_avg"] = round(vgf_tot / vcnt, 2)
+                            default_res[f"{prefix}_venue_ga_avg"] = round(vga_tot / vcnt, 2)
 
                 # 3. Extract Head-to-Head (H2H) Goal Average & Ceiling
                 h2h_blocks = data.get("headToHeadGames", [])
@@ -6949,10 +6994,23 @@ class ExternalAnalyticsCollector:
                             pc_odds["ou_line"] = float(pc["overUnder"])
                         except Exception:
                             pass
+                    # v52.0 Extract Opening vs Current Moneyline Steam Drift (`open` -> `current`/`close`)
+                    h_open_ml = LiveSportsbookAndStatsAPI._american_to_decimal(
+                        (((pc.get("homeTeamOdds") or {}).get("open") or {}).get("moneyLine"))
+                        or ((pc.get("open") or {}).get("homeMoneyLine"))
+                    )
+                    a_open_ml = LiveSportsbookAndStatsAPI._american_to_decimal(
+                        (((pc.get("awayTeamOdds") or {}).get("open") or {}).get("moneyLine"))
+                        or ((pc.get("open") or {}).get("awayMoneyLine"))
+                    )
+                    if h_ml_p and h_open_ml and h_open_ml >= 1.05:
+                        default_res["home_steam_drift"] = round(h_ml_p - h_open_ml, 3)
+                    if a_ml_p and a_open_ml and a_open_ml >= 1.05:
+                        default_res["away_steam_drift"] = round(a_ml_p - a_open_ml, 3)
                     if pc_odds:
                         default_res["pickcenter_odds"] = pc_odds
 
-                # 5. Extract `header.competitions[0].competitors` AND `standings.groups[*].standings.entries` W-D-L + GF/GA!
+                # 5. Extract `header.competitions[0].competitors` (Overall + Venue Home/Away Splits) & `standings` W-D-L + GF/GA!
                 hdr_home_id, hdr_away_id = "", ""
                 hdr_comps = (data.get("header") or {}).get("competitions") or []
                 if hdr_comps and isinstance(hdr_comps[0], dict):
@@ -6973,6 +7031,17 @@ class ExternalAnalyticsCollector:
                                 elif ha_s == "away":
                                     default_res["a_record_str"] = r_sum.strip()
                                     default_res["has_deep_stats"] = True
+                        for rc_it in (recs_s if isinstance(recs_s, list) else []):
+                            if not isinstance(rc_it, dict):
+                                continue
+                            rc_tp = str(rc_it.get("type") or rc_it.get("name") or "").strip().lower()
+                            rc_val = str(rc_it.get("displayValue") or rc_it.get("summary") or "").strip()
+                            if not re.match(r"\d+\s*-\s*\d+\s*-\s*\d+", rc_val):
+                                continue
+                            if ha_s == "home" and rc_tp == "home":
+                                default_res["h_venue_record_str"] = rc_val
+                            elif ha_s == "away" and rc_tp in ("road", "away"):
+                                default_res["a_venue_record_str"] = rc_val
 
                 # Parse full league table in `data["standings"]` (always populated on ESPN `/summary` pre-match!)
                 st_groups = (data.get("standings") or {}).get("groups") or []
@@ -7016,6 +7085,110 @@ class ExternalAnalyticsCollector:
                             if ga_v >= 0 and default_res.get(f"{side_pref}_ga_avg", 0.0) <= 0.0:
                                 default_res[f"{side_pref}_ga_avg"] = round(ga_v / gp_v, 2)
                             default_res["has_deep_stats"] = True
+
+                # 6. v52.0 Extract Injuries, Suspensions, Key Spine (GK/FW/CB) Absences, Confirmed Lineups & Playground/Weather!
+                def _match_side_block(blk_team: Dict[str, Any]) -> str:
+                    bt_id = str(blk_team.get("id") or "")
+                    bt_nm = str(blk_team.get("displayName") or blk_team.get("name") or "")
+                    if hdr_home_id and bt_id == hdr_home_id:
+                        return "h"
+                    if hdr_away_id and bt_id == hdr_away_id:
+                        return "a"
+                    if home_name and bt_nm and teams_match(home_name, bt_nm):
+                        return "h"
+                    if away_name and bt_nm and teams_match(away_name, bt_nm):
+                        return "a"
+                    return ""
+
+                SPINE_POS_CODES = {"GK", "G", "F", "FW", "ST", "CF", "CB", "CD"}
+                OUT_TOKENS = ("out", "suspend", "injur", "red card", "unavailable", "ruled out", "sidelined", "surgery")
+                inj_blocks = data.get("injuries") or []
+                if isinstance(inj_blocks, list):
+                    for ib in inj_blocks:
+                        if not isinstance(ib, dict):
+                            continue
+                        s_pref = _match_side_block(ib.get("team") or {})
+                        if not s_pref:
+                            continue
+                        out_cnt, spine_cnt = 0, 0
+                        names_out: List[str] = []
+                        for inj_it in (ib.get("injuries") or []):
+                            if not isinstance(inj_it, dict):
+                                continue
+                            st_txt = str(inj_it.get("status") or inj_it.get("type") or "Out").strip().lower()
+                            det_txt = str((inj_it.get("details") or {}).get("type") or "").strip().lower() if isinstance(inj_it.get("details"), dict) else ""
+                            if any(ok_w in st_txt for ok_w in ("active", "available", "probable")):
+                                continue
+                            if (not st_txt) or any(ot in st_txt or ot in det_txt for ot in OUT_TOKENS) or "doubt" not in st_txt:
+                                out_cnt += 1
+                                ath = inj_it.get("athlete") or {}
+                                pos_ab = str(((ath.get("position") or {}).get("abbreviation")) or "").strip().upper()
+                                p_name = str(ath.get("shortName") or ath.get("lastName") or ath.get("displayName") or "").strip()
+                                if pos_ab in SPINE_POS_CODES:
+                                    spine_cnt += 1
+                                if p_name and len(names_out) < 3:
+                                    names_out.append(f"{p_name} ({pos_ab})" if pos_ab else p_name)
+                        default_res[f"{s_pref}_injuries_out"] = max(int(default_res.get(f"{s_pref}_injuries_out", 0)), out_cnt)
+                        default_res[f"{s_pref}_key_spine_out"] = max(int(default_res.get(f"{s_pref}_key_spine_out", 0)), spine_cnt)
+                        if names_out:
+                            default_res[f"{s_pref}_out_players"] = names_out
+
+                # Check `rosters` (~60-75m before kickoff) for confirmed starting XIs AND suspended/injured players listed on roster
+                rosters_list = data.get("rosters") or []
+                starters_sides = 0
+                if isinstance(rosters_list, list):
+                    for rb in rosters_list:
+                        if not isinstance(rb, dict):
+                            continue
+                        s_pref_r = _match_side_block(rb.get("team") or {})
+                        r_entries = rb.get("roster") or []
+                        if not isinstance(r_entries, list):
+                            continue
+                        st_count = sum(1 for re_i in r_entries if isinstance(re_i, dict) and re_i.get("starter") is True)
+                        if st_count >= 11:
+                            starters_sides += 1
+                        if s_pref_r and int(default_res.get(f"{s_pref_r}_injuries_out", 0)) == 0:
+                            r_out, r_spine = 0, 0
+                            for re_i in r_entries:
+                                if not isinstance(re_i, dict):
+                                    continue
+                                ath_r = re_i.get("athlete") or {}
+                                inj_list_r = ath_r.get("injuries") or re_i.get("injuries") or []
+                                if isinstance(inj_list_r, list) and inj_list_r:
+                                    st_r = " ".join(str(x.get("status") or "") for x in inj_list_r if isinstance(x, dict)).lower()
+                                    if any(ot in st_r for ot in OUT_TOKENS):
+                                        r_out += 1
+                                        pos_r = str(((re_i.get("position") or ath_r.get("position") or {}).get("abbreviation")) or "").strip().upper()
+                                        if pos_r in SPINE_POS_CODES:
+                                            r_spine += 1
+                            if r_out > 0:
+                                default_res[f"{s_pref_r}_injuries_out"] = r_out
+                                default_res[f"{s_pref_r}_key_spine_out"] = r_spine
+                if starters_sides >= 2:
+                    default_res["lineups_confirmed"] = True
+
+                # Extract Playground / Pitch Surface (`grass` vs artificial turf) & Weather (`gameInfo`)
+                g_info = data.get("gameInfo") or {}
+                if isinstance(g_info, dict):
+                    ven = g_info.get("venue") or {}
+                    if isinstance(ven, dict):
+                        default_res["venue_name"] = str(ven.get("fullName") or ven.get("shortName") or "").strip()
+                        if ven.get("grass") is False:
+                            default_res["is_artificial_turf"] = True
+                    wth = g_info.get("weather") or {}
+                    if isinstance(wth, dict) and wth:
+                        w_desc = str(wth.get("displayValue") or wth.get("description") or "").strip()
+                        default_res["weather_desc"] = w_desc
+                        w_low = w_desc.lower()
+                        temp_f = wth.get("temperature")
+                        is_freezing = False
+                        if temp_f is not None:
+                            try:
+                                is_freezing = float(temp_f) <= 33.0
+                            except Exception:
+                                is_freezing = False
+                        if is_freezing or any(sw in w_low for sw in ("snow", "storm", "heavy rain", "thunder", "blizzard", "gale", "waterlogged")):
+                            default_res["severe_weather"] = True
 
                 default_res["max_recent_match_goals"] = max_goals_seen
                 default_res["high_ceiling_4plus_games"] = cnt_4plus
@@ -7125,16 +7298,47 @@ class QuantitativeEnsembleModels:
                 lam_h = max(0.40, lam_h - abs(win_gap) * 0.55)
 
         if deep_stats and deep_stats.get("has_deep_stats"):
-            h_gf = deep_stats.get("h_gf_avg", 0.0)
-            a_ga = deep_stats.get("a_ga_avg", 0.0)
-            a_gf = deep_stats.get("a_gf_avg", 0.0)
-            h_ga = deep_stats.get("h_ga_avg", 0.0)
+            h_gf = float(deep_stats.get("h_gf_avg", 0.0) or 0.0)
+            a_ga = float(deep_stats.get("a_ga_avg", 0.0) or 0.0)
+            a_gf = float(deep_stats.get("a_gf_avg", 0.0) or 0.0)
+            h_ga = float(deep_stats.get("h_ga_avg", 0.0) or 0.0)
+            # v52.0 Blend venue-specific Home GF/GA & Away Road GF/GA when available!
+            hv_gf = float(deep_stats.get("h_venue_gf_avg", 0.0) or 0.0)
+            hv_ga = float(deep_stats.get("h_venue_ga_avg", 0.0) or 0.0)
+            av_gf = float(deep_stats.get("a_venue_gf_avg", 0.0) or 0.0)
+            av_ga = float(deep_stats.get("a_venue_ga_avg", 0.0) or 0.0)
+            if hv_gf > 0:
+                h_gf = (0.55 * hv_gf + 0.45 * h_gf) if h_gf > 0 else hv_gf
+            if hv_ga > 0:
+                h_ga = (0.55 * hv_ga + 0.45 * h_ga) if h_ga > 0 else hv_ga
+            if av_gf > 0:
+                a_gf = (0.55 * av_gf + 0.45 * a_gf) if a_gf > 0 else av_gf
+            if av_ga > 0:
+                a_ga = (0.55 * av_ga + 0.45 * a_ga) if a_ga > 0 else av_ga
             if h_gf > 0 or a_ga > 0:
                 emp_h = (h_gf + a_ga) / 2.0 if (h_gf > 0 and a_ga > 0) else max(h_gf, a_ga)
                 lam_h = 0.45 * lam_h + 0.55 * emp_h
             if a_gf > 0 or h_ga > 0:
                 emp_a = (a_gf + h_ga) / 2.0 if (a_gf > 0 and h_ga > 0) else max(a_gf, h_ga)
                 lam_a = 0.45 * lam_a + 0.55 * emp_a
+        if deep_stats:
+            # v52.0 Injury/Key-Spine, Artificial Turf & Severe Weather xG Modifiers
+            h_inj = int(deep_stats.get("h_injuries_out", 0) or 0)
+            a_inj = int(deep_stats.get("a_injuries_out", 0) or 0)
+            h_sp = int(deep_stats.get("h_key_spine_out", 0) or 0)
+            a_sp = int(deep_stats.get("a_key_spine_out", 0) or 0)
+            if h_inj > 0 or h_sp > 0:
+                lam_h *= max(0.80, 1.0 - min(0.18, h_sp * 0.055 + max(0, h_inj - h_sp) * 0.022))
+                lam_a *= min(1.15, 1.0 + min(0.12, h_sp * 0.035 + max(0, h_inj - h_sp) * 0.015))
+            if a_inj > 0 or a_sp > 0:
+                lam_a *= max(0.80, 1.0 - min(0.18, a_sp * 0.055 + max(0, a_inj - a_sp) * 0.022))
+                lam_h *= min(1.15, 1.0 + min(0.12, a_sp * 0.035 + max(0, a_inj - a_sp) * 0.015))
+            if deep_stats.get("is_artificial_turf"):
+                lam_h *= 1.04
+                lam_a *= 0.95
+            if deep_stats.get("severe_weather"):
+                lam_h *= 0.90
+                lam_a *= 0.90
 
         # Anchor total goals to live sportsbook Over/Under line when available
         if live_over_odds and live_under_odds and live_over_odds > 1.05 and live_under_odds > 1.05:
@@ -7628,11 +7832,17 @@ class SafeCushionBetCreator:
         lam_h = max(0.4, float(dc.get("lam_h", 1.40)))
         lam_a = max(0.3, float(dc.get("lam_a", 1.10)))
 
-        # Blended true underlying 1x2 & goal probabilities (70% Dixon-Coles statistical model + 30% de-vigged market anchor)
-        p_h = 0.30 * mkt_p_h + 0.70 * dc_h
-        p_d = 0.30 * mkt_p_d + 0.70 * dc_d
-        p_a = max(0.03, 1.0 - p_h - p_d)
-        p_o25 = 0.30 * mkt_p_o25 + 0.70 * dc_o25
+        # v51.2 Sharp-Anchored Probability & Injury/Cross-League Sanity Cap:
+        # Weight 60% de-vigged sharp bookmaker line + 40% Dixon-Coles, and cap raw W-D-L optimism at +7% over market
+        # so hidden injuries, UEFA rotation, or weaker-league domestic records NEVER manufacture fake +EV on underdogs!
+        capped_dc_h = min(dc_h, mkt_p_h + 0.07)
+        capped_dc_a = min(dc_a, mkt_p_a + 0.07)
+        p_h = 0.60 * mkt_p_h + 0.40 * capped_dc_h
+        p_a = 0.60 * mkt_p_a + 0.40 * capped_dc_a
+        p_d = max(0.08, 1.0 - p_h - p_a)
+        _norm_1x2 = p_h + p_d + p_a
+        p_h, p_d, p_a = p_h / _norm_1x2, p_d / _norm_1x2, p_a / _norm_1x2
+        p_o25 = 0.48 * mkt_p_o25 + 0.52 * min(dc_o25, mkt_p_o25 + 0.095)
         p_u25 = 1.0 - p_o25
 
         p_win = 0.50
@@ -7838,6 +8048,8 @@ class SafeCushionBetCreator:
             if m.get("home_odds") or m.get("away_odds") or m.get("over_odds"):
                 m["has_live_odds"] = True
 
+        _non_kambi_h_od = float((live_pw_pre or {}).get("home_1x2") or m.get("home_odds") or 0.0)
+        _non_kambi_a_od = float((live_pw_pre or {}).get("away_1x2") or m.get("away_odds") or 0.0)
         glob_pre = ExternalAnalyticsCollector.lookup_global_bookie_odds(home, away, slug, str(m.get("event_id") or ""))
         if glob_pre:
             m = dict(m)
@@ -7906,6 +8118,88 @@ class SafeCushionBetCreator:
         a_recent_l = a_form.count("L") if a_form else int(round(a_loss_rate * 5))
         combined_draws = h_recent_d + a_recent_d
 
+        # v51.2 UEFA Cross-League Coefficient Normalization:
+        # Prevent weaker-league domestic records (e.g. Belgian/Turkish/Norwegian 70% W-D-L) from masquerading as favorites
+        # against Big-5 League clubs (Premier League, LaLiga, Serie A, Bundesliga, Ligue 1) in UEFA competitions!
+        if slug in ("uefa.champions", "uefa.europa", "uefa.europa.conf"):
+            h_big5 = _is_top_flight_cup_club(home)
+            a_big5 = _is_top_flight_cup_club(away)
+            if h_big5 and not a_big5:
+                h_win_rate = min(0.82, h_win_rate + 0.08)
+                a_win_rate = max(0.14, a_win_rate - 0.16)
+                a_loss_rate = min(0.68, a_loss_rate + 0.12)
+            elif a_big5 and not h_big5:
+                a_win_rate = min(0.80, a_win_rate + 0.08)
+                h_win_rate = max(0.14, h_win_rate - 0.16)
+                h_loss_rate = min(0.68, h_loss_rate + 0.12)
+
+        # v52.0 Playground / Venue Home-vs-Away Split Blending & Hard Vetoes:
+        # Never let a strong home record hide a terrible 1-1-6 road collapse (or vice versa)!
+        h_vrec_str = str(deep_stats.get("h_venue_record_str") or m.get("home_venue_record") or "").strip()
+        a_vrec_str = str(deep_stats.get("a_venue_record_str") or m.get("away_venue_record") or "").strip()
+        h_vform = str(deep_stats.get("h_venue_form_str") or "").strip()
+        a_vform = str(deep_stats.get("a_venue_form_str") or "").strip()
+        h_vw, h_vd, h_vl = cls._parse_w_d_l(h_vrec_str, "") if h_vrec_str else (0, 0, 0)
+        a_vw, a_vd, a_vl = cls._parse_w_d_l(a_vrec_str, "") if a_vrec_str else (0, 0, 0)
+        h_vsample = h_vw + h_vd + h_vl
+        a_vsample = a_vw + a_vd + a_vl
+        home_playground_veto = False
+        away_playground_veto = False
+        if h_vsample >= 4:
+            h_v_wr = h_vw / h_vsample
+            h_v_lr = h_vl / h_vsample
+            h_win_rate = 0.55 * h_v_wr + 0.45 * h_win_rate
+            h_loss_rate = 0.55 * h_v_lr + 0.45 * h_loss_rate
+            if h_v_wr < 0.38 or h_v_lr >= 0.45:
+                home_playground_veto = True
+        if a_vsample >= 4:
+            a_v_wr = a_vw / a_vsample
+            a_v_lr = a_vl / a_vsample
+            a_win_rate = 0.55 * a_v_wr + 0.45 * a_win_rate
+            a_loss_rate = 0.55 * a_v_lr + 0.45 * a_loss_rate
+            if a_v_wr < 0.34 or a_v_lr >= 0.55:
+                away_playground_veto = True
+        if len(h_vform) >= 3 and h_vform[-3:] == "LLL":
+            home_playground_veto = True
+        if len(a_vform) >= 3 and a_vform[-3:] == "LLL":
+            away_playground_veto = True
+        if float(deep_stats.get("h_venue_ga_avg") or 0.0) >= 1.85:
+            home_playground_veto = True
+        if float(deep_stats.get("a_venue_ga_avg") or 0.0) >= 1.85:
+            away_playground_veto = True
+
+        # v52.0 Injuries, Suspensions & Key-Spine (GK/FW/CB) Absence Adjustments + Hard Veto:
+        h_inj_out = int(deep_stats.get("h_injuries_out") or 0)
+        a_inj_out = int(deep_stats.get("a_injuries_out") or 0)
+        h_spine_out = int(deep_stats.get("h_key_spine_out") or 0)
+        a_spine_out = int(deep_stats.get("a_key_spine_out") or 0)
+        if h_inj_out > 0 or h_spine_out > 0:
+            _h_pen = min(0.14, h_spine_out * 0.035 + max(0, h_inj_out - h_spine_out) * 0.018)
+            h_win_rate = max(0.12, h_win_rate - _h_pen)
+            h_loss_rate = min(0.72, h_loss_rate + _h_pen * 0.75)
+        if a_inj_out > 0 or a_spine_out > 0:
+            _a_pen = min(0.14, a_spine_out * 0.035 + max(0, a_inj_out - a_spine_out) * 0.018)
+            a_win_rate = max(0.10, a_win_rate - _a_pen)
+            a_loss_rate = min(0.74, a_loss_rate + _a_pen * 0.75)
+        home_injury_veto = bool(
+            (h_inj_out >= 4 and (h_inj_out - a_inj_out) >= 2)
+            or (h_spine_out >= 2 and a_spine_out == 0)
+            or ((h_inj_out - a_inj_out) >= 3)
+        )
+        away_injury_veto = bool(
+            (a_inj_out >= 4 and (a_inj_out - h_inj_out) >= 2)
+            or (a_spine_out >= 2 and h_spine_out == 0)
+            or ((a_inj_out - h_inj_out) >= 3)
+        )
+        severe_weather_veto_over = bool(deep_stats.get("severe_weather"))
+
+        # Also anchor team win/loss rates toward real sharp 1x2 odds whenever raw W-D-L diverges wildly (>16%) due to injuries/rotation!
+        if _mkt_ph > 0 and _mkt_pa > 0:
+            if (h_win_rate - _mkt_ph) > 0.16:
+                h_win_rate = 0.55 * _mkt_ph + 0.45 * h_win_rate
+            if (a_win_rate - _mkt_pa) > 0.16:
+                a_win_rate = 0.55 * _mkt_pa + 0.45 * a_win_rate
+
         dc = QuantitativeEnsembleModels.run_dixon_coles_matrix(
             h_form, a_form, h_win_rate, h_loss_rate, a_win_rate, a_loss_rate,
             combined_draws, is_tactical, m.get("over_odds"), m.get("under_odds"), deep_stats=deep_stats, league_slug=slug
@@ -7914,6 +8208,25 @@ class SafeCushionBetCreator:
             dc["lam_h"], dc["lam_a"], h_recent_w, a_recent_w, combined_draws, is_tactical
         )
         bc_odds = ExternalAnalyticsCollector.fetch_bcgame_accurate_odds(eff_fdate, home, away, m, dc, nb_c)
+
+        # v52.0 Sharp Reverse-Steam & Kambi Cross-Bookmaker Drift Veto:
+        # Catches late star injuries, surprise rotated XIs, and stale BC.Game odds when sharp European money steams against a team!
+        h_steam_drift = float(deep_stats.get("home_steam_drift") or 0.0)
+        a_steam_drift = float(deep_stats.get("away_steam_drift") or 0.0)
+        kambi_h_ml = float((glob_pre or {}).get("home_1x2") or 0.0)
+        kambi_a_ml = float((glob_pre or {}).get("away_1x2") or 0.0)
+        _ref_h_prices = [p for p in (_non_kambi_h_od, float(bc_odds.get("home_1x2") or 0.0)) if p >= 1.35]
+        _ref_a_prices = [p for p in (_non_kambi_a_od, float(bc_odds.get("away_1x2") or 0.0)) if p >= 1.35]
+        home_steam_veto = bool(
+            h_steam_drift >= 0.18
+            or (kambi_h_ml >= 1.40 and _ref_h_prices and (kambi_h_ml - min(_ref_h_prices)) >= 0.16)
+        )
+        away_steam_veto = bool(
+            a_steam_drift >= 0.18
+            or (kambi_a_ml >= 1.40 and _ref_a_prices and (kambi_a_ml - min(_ref_a_prices)) >= 0.16)
+        )
+        block_home_side = bool(home_playground_veto or home_injury_veto or home_steam_veto)
+        block_away_side = bool(away_playground_veto or away_injury_veto or away_steam_veto)
 
         nh_key = f"{normalize_team_str(home)}_vs_{normalize_team_str(away)}"
         bc_portal_entry = ExternalAnalyticsCollector._bcgame_portal_cache.get(nh_key, {})
@@ -8026,39 +8339,39 @@ class SafeCushionBetCreator:
             _pf_adnb = _pf_a / max(0.05, _pf_h + _pf_a)
             _inv_ou = (1.0 / max(1.04, bc_odds["over_25"])) + (1.0 / max(1.04, bc_odds["under_25"]))
             _pf_o25 = (1.0 / max(1.04, bc_odds["over_25"])) / _inv_ou
-            if _pf_h >= (0.460 if (portfolio_fill_mode or bc_odds["away_1x2"] >= 3.40) else 0.515):
+            if _pf_h >= (0.500 if (portfolio_fill_mode or bc_odds["away_1x2"] >= 3.55) else 0.515):
                 ballot["home_win"].add("Sharp Market")
                 ballot["home_1x"].add("Sharp Market")
                 if _pf_h >= 0.585:
                     ballot["home_handicap"].add("Sharp Market")
-            elif _pf_hdnb >= (0.555 if portfolio_fill_mode else 0.595):
+            elif _pf_hdnb >= (0.585 if portfolio_fill_mode else 0.595):
                 ballot["home_1x"].add("Sharp Market")
-            if _pf_a >= (0.445 if (portfolio_fill_mode or bc_odds["home_1x2"] >= 2.95) else 0.495):
+            if _pf_a >= (0.485 if (portfolio_fill_mode or bc_odds["home_1x2"] >= 3.25) else 0.495):
                 ballot["away_win"].add("Sharp Market")
                 ballot["away_x2"].add("Sharp Market")
-            elif _pf_adnb >= (0.545 if portfolio_fill_mode else 0.585):
+            elif _pf_adnb >= (0.580 if portfolio_fill_mode else 0.585):
                 ballot["away_x2"].add("Sharp Market")
             if bc_odds.get("has_real_corners_odds", 0.0) > 0.0 and (nb_c["mu_corners"] >= 10.2 or bc_odds["home_1x2"] <= 1.45 or bc_odds["away_1x2"] <= 1.45):
                 ballot["corners_over_95"].add("Sharp Market")
                 ballot["corners_over_95"].add("Poisson xG")
-            if _pf_o25 >= (0.515 if portfolio_fill_mode else 0.535):
+            if _pf_o25 >= (0.528 if portfolio_fill_mode else 0.535):
                 ballot["over_25"].add("Sharp Market")
-            elif (1.0 - _pf_o25) >= (0.525 if portfolio_fill_mode else 0.545):
+            elif (1.0 - _pf_o25) >= (0.538 if portfolio_fill_mode else 0.545):
                 ballot["under_25"].add("Sharp Market")
             if portfolio_fill_mode:
-                if dc.get("p_home_win", 0.0) >= 50.0:
+                if dc.get("p_home_win", 0.0) >= 54.5:
                     ballot["home_win"].add("Poisson xG")
                     ballot["home_1x"].add("Poisson xG")
-                elif dc.get("p_home_dnb", 0.0) >= 57.0:
+                elif dc.get("p_home_dnb", 0.0) >= 62.5:
                     ballot["home_1x"].add("Poisson xG")
-                if dc.get("p_away_win", 0.0) >= 48.0:
+                if dc.get("p_away_win", 0.0) >= 52.5:
                     ballot["away_win"].add("Poisson xG")
                     ballot["away_x2"].add("Poisson xG")
-                elif dc.get("p_away_dnb", 0.0) >= 56.0:
+                elif dc.get("p_away_dnb", 0.0) >= 61.5:
                     ballot["away_x2"].add("Poisson xG")
-                if dc.get("lam_total", 0.0) >= 2.60:
+                if dc.get("lam_total", 0.0) >= 2.80:
                     ballot["over_25"].add("Poisson xG")
-                if dc.get("p_btts_yes", 0.0) >= 55.0:
+                if dc.get("p_btts_yes", 0.0) >= 57.5:
                     ballot["btts_yes"].add("Poisson xG")
             if bc_odds.get("btts_yes", 9.0) <= 1.78:
                 ballot["btts_yes"].add("Sharp Market")
@@ -8107,11 +8420,13 @@ class SafeCushionBetCreator:
 
         strict_mode_eff = strict_channel_quality and (not portfolio_fill_mode)
 
-        # ── 1. Home Winner (`Main Tab ➔ 1x2 ➔ {Home}` @ 1.68 – 2.04) ──
+        # ── 1. Home Winner (`Main Tab ➔ 1x2 ➔ {Home}` @ 1.42 – 1.96) ──
         ok_m1, n_f1, _, c_bon1, c_tag1 = ExpertConsensusHub.evaluate_market_consensus(ballot, "home_1x2", strict_channel_mode=strict_mode_eff)
         if (
             ok_m1
-            and MIN_SINGLE_ODDS <= bc_odds["home_1x2"] <= 2.04
+            and not block_home_side
+            and MIN_SINGLE_ODDS <= bc_odds["home_1x2"] <= 1.96
+            and bc_odds["home_1x2"] + 0.65 <= bc_odds["away_1x2"]
             and (not strict_mode_eff or (dc["p_draw"] < 27.8 and combined_draws <= 4))
             and (not portfolio_fill_mode or (dc["p_draw"] < 30.2 and combined_draws <= 5))
             and h_win_rate >= a_win_rate + (0.05 if portfolio_fill_mode else 0.11)
@@ -8139,6 +8454,7 @@ class SafeCushionBetCreator:
             ok_m2, n_f2, c_bon2, c_tag2 = True, max(2, n_f1), c_bon1, c_tag1
         if (
             ok_m2
+            and not block_home_side
             and 1.16 <= bc_odds["home_1x2"] <= 1.67
             and h_recent_w >= (2 if portfolio_fill_mode else 3)
             and h_recent_l <= (2 if portfolio_fill_mode else 1)
@@ -8197,7 +8513,9 @@ class SafeCushionBetCreator:
         ok_m3, n_f3, _, c_bon3, c_tag3 = ExpertConsensusHub.evaluate_market_consensus(ballot, "away_1x2", strict_channel_mode=strict_mode_eff)
         if (
             ok_m3
-            and MIN_SINGLE_ODDS <= bc_odds["away_1x2"] <= (2.10 if bc_odds["dnb_away"] <= 1.62 else 2.04)
+            and not block_away_side
+            and MIN_SINGLE_ODDS <= bc_odds["away_1x2"] <= 1.92
+            and bc_odds["away_1x2"] + 0.85 <= bc_odds["home_1x2"]
             and (not strict_mode_eff or (dc["p_draw"] < 27.5 and combined_draws <= 4))
             and (not portfolio_fill_mode or (dc["p_draw"] < 30.0 and combined_draws <= 5))
             and a_win_rate >= h_win_rate + (0.06 if portfolio_fill_mode else 0.12)
@@ -8239,6 +8557,7 @@ class SafeCushionBetCreator:
             _aw_hc_ln = -1.5
         if (
             ok_m3
+            and not block_away_side
             and 1.18 <= bc_odds["away_1x2"] <= 1.67
             and _aw_hc_od >= MIN_SINGLE_ODDS
             and a_win_rate >= h_win_rate + (0.10 if portfolio_fill_mode else 0.14)
@@ -8257,14 +8576,18 @@ class SafeCushionBetCreator:
             real_alt3b = BankrollStakeSizer.build_guaranteed_safe_alt_line(sel, "handicap", home, away, bc_odds, odds)
             candidates.append((score, cls._build_single(date_str, home, away, "handicap", sel, _aw_hc_ln, odds, prob, score - 52.0, why, league_label, bookie, kickoff_str, alt_line=real_alt3b, expert_sources=max(3, n_f3)), c_leg_aw))
 
-        # ── 4. Away Contender Draw No Bet (`Main Tab ➔ Draw No Bet ➔ {Away}` @ 1.62 – 1.98) ──
+        # ── 4. Clear Away Favorite Draw No Bet (`Main Tab ➔ Draw No Bet ➔ {Away}` @ 1.42 – 1.65 ONLY — Zero Away Underdogs/Coin-Flips!) ──
         ok_m4, n_f4, _, c_bon4, c_tag4 = ExpertConsensusHub.evaluate_market_consensus(ballot, "away_dnb", strict_channel_mode=strict_mode_eff)
         if (
             ok_m4
-            and MIN_SINGLE_ODDS <= bc_odds["dnb_away"] <= 2.02
-            and a_win_rate >= h_win_rate + 0.06
-            and a_recent_l <= 2
-            and h_recent_w <= 3
+            and not block_away_side
+            and MIN_SINGLE_ODDS <= bc_odds["dnb_away"] <= 1.65
+            and bc_odds["away_1x2"] <= 2.12
+            and bc_odds["away_1x2"] + 0.45 <= bc_odds["home_1x2"]
+            and a_win_rate >= h_win_rate + 0.12
+            and a_recent_l <= 1
+            and h_recent_w <= 2
+            and dc["lam_h"] <= 1.35
             and not is_in_cooldown("draw_no_bet")
         ):
             odds = bc_odds["dnb_away"]
@@ -8273,19 +8596,23 @@ class SafeCushionBetCreator:
             score = prob + base_boost + strat_mod("draw_no_bet") + c_bon4
             why = _with_consensus(
                 c_tag4,
-                f"Disciplined {away} outfit ({a_form}) match up well at {home} ({h_form}), with full stake refund if drawn."
+                f"Clear away favorite {away} ({a_form}) control the matchup at {home} ({h_form}), with full stake refund if drawn."
             )
             real_alt4 = BankrollStakeSizer.build_guaranteed_safe_alt_line(sel, "dnb", home, away, bc_odds, odds)
-            candidates.append((score + 4.0, cls._build_single(date_str, home, away, "dnb", sel, None, odds, prob, score - 52.0, why, league_label, bookie, kickoff_str, alt_line=real_alt4, expert_sources=max(3, n_f4)), awayx2_leg))
+            candidates.append((score, cls._build_single(date_str, home, away, "dnb", sel, None, odds, prob, score - 52.0, why, league_label, bookie, kickoff_str, alt_line=real_alt4, expert_sources=max(3, n_f4)), awayx2_leg))
 
-        # ── 5. Home Contender Draw No Bet (`Main Tab ➔ Draw No Bet ➔ {Home}` @ 1.62 – 1.98) ──
+        # ── 5. Clear Home Favorite Draw No Bet (`Main Tab ➔ Draw No Bet ➔ {Home}` @ 1.42 – 1.68 ONLY — Zero Home Underdogs/Coin-Flips!) ──
         ok_m5, n_f5, _, c_bon5, c_tag5 = ExpertConsensusHub.evaluate_market_consensus(ballot, "home_dnb", strict_channel_mode=strict_mode_eff)
         if (
             ok_m5
-            and MIN_SINGLE_ODDS <= bc_odds["dnb_home"] <= 2.02
-            and h_win_rate >= a_win_rate + 0.05
-            and h_recent_l <= 2
-            and a_recent_w <= 3
+            and not block_home_side
+            and MIN_SINGLE_ODDS <= bc_odds["dnb_home"] <= 1.68
+            and bc_odds["home_1x2"] <= 2.20
+            and bc_odds["home_1x2"] + 0.35 <= bc_odds["away_1x2"]
+            and h_win_rate >= a_win_rate + 0.10
+            and h_recent_l <= 1
+            and a_recent_w <= 2
+            and dc["lam_a"] <= 1.35
             and not is_in_cooldown("draw_no_bet")
         ):
             odds = bc_odds["dnb_home"]
@@ -8294,10 +8621,10 @@ class SafeCushionBetCreator:
             score = prob + base_boost + strat_mod("draw_no_bet") + c_bon5
             why = _with_consensus(
                 c_tag5,
-                f"Hard-to-beat {home} side on home turf ({h_form} vs {a_form}) — full stake refund protection on a draw."
+                f"Clear home favorite {home} ({h_form} vs {a_form}) hold matchup control with full stake refund on a draw."
             )
             real_alt5 = BankrollStakeSizer.build_guaranteed_safe_alt_line(sel, "dnb", home, away, bc_odds, odds)
-            candidates.append((score + 4.0, cls._build_single(date_str, home, away, "dnb", sel, None, odds, prob, score - 52.0, why, league_label, bookie, kickoff_str, alt_line=real_alt5, expert_sources=max(3, n_f5)), home1x_leg))
+            candidates.append((score, cls._build_single(date_str, home, away, "dnb", sel, None, odds, prob, score - 52.0, why, league_label, bookie, kickoff_str, alt_line=real_alt5, expert_sources=max(3, n_f5)), home1x_leg))
 
         # ── 6. High-Siege Corners (`Stats Tab ➔ Total corners ➔ Over 9.5 / Over 10.5` @ 1.68 – 2.02) ──
         ok_m6, n_f6, _, c_bon6, c_tag6 = ExpertConsensusHub.evaluate_market_consensus(ballot, "corners_over_95", strict_channel_mode=strict_mode_eff)
@@ -8355,6 +8682,7 @@ class SafeCushionBetCreator:
         ok_m8, n_f8, _, c_bon8, c_tag8 = ExpertConsensusHub.evaluate_market_consensus(ballot, "over_25", strict_channel_mode=strict_mode_eff)
         if (
             ok_m8
+            and not severe_weather_veto_over
             and bc_odds.get("avail_over_20", 0.0) > 0.0
             and MIN_SINGLE_ODDS <= bc_odds["over_20"] <= 1.98
             and not has_btts_no_signal
@@ -8379,6 +8707,7 @@ class SafeCushionBetCreator:
         # Requires >= 2 expert sources agreeing so 2nd-division 0-2 low-scoring traps are skipped!
         if (
             ok_m8
+            and not severe_weather_veto_over
             and n_f8 >= 2
             and 1.62 <= bc_odds["over_25"] <= 1.98
             and (bc_odds.get("avail_over_20", 0.0) <= 0.0 or bc_odds["over_20"] < MIN_SINGLE_ODDS or dc["lam_total"] >= 3.05)
@@ -8465,7 +8794,7 @@ class SafeCushionBetCreator:
                 if dc["p_draw"] >= 23.5 or combined_draws >= 3 or n_src_est < 4 or _side_wp < 58.0:
                     _dnb_k = "dnb_away" if _is_aw_c else "dnb_home"
                     _dc_k = "dc_x2" if _is_aw_c else "dc_1x"
-                    if MIN_SINGLE_ODDS <= float(bc_odds.get(_dnb_k) or 0.0) <= 1.85:
+                    if MIN_SINGLE_ODDS <= float(bc_odds.get(_dnb_k) or 0.0) <= 1.68:
                         cand_item.market_type = "dnb"
                         cand_item.selection = f"Main Tab ➔ Draw No Bet ➔ {_pk_team_c}"
                         cand_item.line = None
@@ -8520,8 +8849,10 @@ class SafeCushionBetCreator:
             # When `needs_live_screen_odds` is True, `cand_item.odds` is a synthetic 5.8%-vig placeholder around `dc`,
             # which mathematically forces `true_ev` negative before Playwright reads real BC.Game odds!
             # Enforce `true_ev >= 1.5` now when real bookmaker odds exist, and re-verify after Playwright for `__NEEDS_LIVE_BC_ODDS__`!
-            min_ev_req = 2.0 if cand_item.market_type == "corners_over_under" else 1.5
+            min_ev_req = 2.0 if (cand_item.market_type == "corners_over_under" or portfolio_fill_mode) else 1.5
             if strict_channel_quality and (not needs_live_screen_odds) and true_ev < min_ev_req:
+                continue
+            if portfolio_fill_mode and (not needs_live_screen_odds) and dec_wr < 63.0:
                 continue
             is_unanimous_2plus = (n_src_est >= 2 and ("Unanimous" in (cand_item.rationale or "") or "/2 Sources" in (cand_item.rationale or "")))
             if strict_channel_quality and n_src_est < 3 and not (is_unanimous_2plus and all_elite_votes >= 1):
@@ -8542,6 +8873,22 @@ class SafeCushionBetCreator:
 
         vetted_candidates.sort(key=lambda x: x[0], reverse=True)
         best_score, best_single, best_combo_leg = vetted_candidates[0]
+        # v52.0 Enrich `📊 Why` with concise, real pre-match Playground / Squad / Confirmed-XI notes when present
+        _intel_bits: List[str] = []
+        _is_aw_best = LiveSportsbookAndStatsAPI._is_away_team_selected(best_single.selection, home, away)
+        if best_single.market_type in ("1x2", "dnb", "handicap"):
+            if (not _is_aw_best) and h_vrec_str:
+                _intel_bits.append(f"Home split {h_vrec_str}")
+            elif _is_aw_best and a_vrec_str:
+                _intel_bits.append(f"Away split {a_vrec_str}")
+            if (not _is_aw_best) and a_inj_out >= 2:
+                _intel_bits.append(f"{away} missing {a_inj_out} out")
+            elif _is_aw_best and h_inj_out >= 2:
+                _intel_bits.append(f"{home} missing {h_inj_out} out")
+        if deep_stats.get("lineups_confirmed"):
+            _intel_bits.append("Confirmed XI")
+        if _intel_bits and not any(b in (best_single.rationale or "") for b in _intel_bits):
+            best_single.rationale = f"{(best_single.rationale or '').rstrip('.')} ({' • '.join(_intel_bits)})." 
         ko_dt_m = m.get("kickoff_dt") or parse_kickoff_utc(str(m.get("raw_kickoff_iso") or m.get("kickoff_iso") or ""))
         ko_ep_m = float(ko_dt_m.timestamp()) if ko_dt_m is not None else 0.0
         ev_id_m = str(m.get("event_id") or "")
@@ -8620,19 +8967,20 @@ class SafeCushionBetCreator:
         m: Dict[str, Any],
         date_str: str,
         buzz_teams: Set[str],
-        require_verified_bookie: bool = True
+        require_verified_bookie: bool = True,
+        max_hours_ahead: float = 14.5
     ) -> Optional[Tuple[float, Dict[str, Any]]]:
         """
-        v36.0 Verified Today-Only BC.Game Mega-Accumulator Cushion Selector:
-        • STRICT <= 18.0h Kickoff Gate: NEVER grabs 48h Monday matches (like Bologna FC vs Udinese Calcio)
-          on a Saturday slate — every leg is on today's/tonight's active BC.Game matchday board!
+        v52.0 Verified Today-Only BC.Game Mega-Accumulator Cushion Selector:
+        • STRICT <= 14.5h Same-Day Kickoff Gate: NEVER grabs 48h future matches — every leg is on today's
+          verified BC.Game matchday board after pre-match odds & team news settle!
         • STRICT Live Bookmaker Verification (`is_verified_on_bookmakers > 0`): Only selects matches
           confirmed on live sportsbook feeds with exact unaltered BC.Game odds and exact BC.Game club names!
         """
         if m.get("is_finished") or m.get("is_live") or m.get("is_postponed"):
             return None
         hours_left = m.get("hours_until_kickoff")
-        if hours_left is None or hours_left < MIN_HOURS_BEFORE_KICKOFF or hours_left > ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF:
+        if hours_left is None or hours_left < MIN_HOURS_BEFORE_KICKOFF or hours_left > max_hours_ahead:
             return None
 
         home = to_bcgame_team_name(m["home"])
@@ -8670,7 +9018,17 @@ class SafeCushionBetCreator:
         combined_losses = h_recent_l + a_recent_l
         is_tactical = slug in LOW_SCORING_TACTICAL_LEAGUE_SLUGS
 
-        deep_st = ExternalAnalyticsCollector.fetch_espn_prematch_deep_analytics(m.get("event_id", ""))
+        deep_st = ExternalAnalyticsCollector.fetch_espn_prematch_deep_analytics(m.get("event_id", ""), home, away)
+        _lotto_blk_h = bool(
+            float(deep_st.get("home_steam_drift") or 0.0) >= 0.18
+            or (int(deep_st.get("h_injuries_out") or 0) - int(deep_st.get("a_injuries_out") or 0)) >= 3
+            or (int(deep_st.get("h_key_spine_out") or 0) >= 2 and int(deep_st.get("a_key_spine_out") or 0) == 0)
+        )
+        _lotto_blk_a = bool(
+            float(deep_st.get("away_steam_drift") or 0.0) >= 0.18
+            or (int(deep_st.get("a_injuries_out") or 0) - int(deep_st.get("h_injuries_out") or 0)) >= 3
+            or (int(deep_st.get("a_key_spine_out") or 0) >= 2 and int(deep_st.get("h_key_spine_out") or 0) == 0)
+        )
         dc = QuantitativeEnsembleModels.run_dixon_coles_matrix(
             h_form, a_form, h_win_rate, h_loss_rate, a_win_rate, a_loss_rate,
             combined_draws, is_tactical, m.get("over_odds"), m.get("under_odds"), deep_stats=deep_st, league_slug=slug
@@ -8700,7 +9058,7 @@ class SafeCushionBetCreator:
 
         # 1a. Dominant Home Favorite `1x2` (when `dc_1x < 1.12` on UCL/UEL favorites like 1.18-1.46!)
         odd_h_ml = round(bc_odds["home_1x2"], 2)
-        if ok_1x and dc["p_home_win"] >= 66.0 and h_recent_l <= 1 and h_win_rate >= a_win_rate + 0.14 and 1.16 <= odd_h_ml <= 1.46:
+        if (not _lotto_blk_h) and ok_1x and dc["p_home_win"] >= 66.0 and h_recent_l <= 1 and h_win_rate >= a_win_rate + 0.14 and 1.16 <= odd_h_ml <= 1.46:
             cushions.append((
                 dc["p_home_win"] + 12.0 + buzz_bonus + min(8.0, nf_1x * 1.8),
                 {"home": home, "away": away, "league": lg_short, "kickoff": ko_short, "market_type": "1x2", "selection": f"1x2 ➔ {home}", "line": None, "odds": odd_h_ml}
@@ -8708,7 +9066,7 @@ class SafeCushionBetCreator:
 
         # 1b. Dominant Away Favorite `1x2` (`1.18-1.45`)
         odd_a_ml = round(bc_odds["away_1x2"], 2)
-        if ok_x2 and dc["p_away_win"] >= 66.0 and a_recent_l <= 1 and a_win_rate >= h_win_rate + 0.16 and 1.18 <= odd_a_ml <= 1.45:
+        if (not _lotto_blk_a) and ok_x2 and dc["p_away_win"] >= 66.0 and a_recent_l <= 1 and a_win_rate >= h_win_rate + 0.16 and 1.18 <= odd_a_ml <= 1.45:
             cushions.append((
                 dc["p_away_win"] + 12.0 + buzz_bonus + min(8.0, nf_x2 * 1.8),
                 {"home": home, "away": away, "league": lg_short, "kickoff": ko_short, "market_type": "1x2", "selection": f"1x2 ➔ {away}", "line": None, "odds": odd_a_ml}
@@ -8716,7 +9074,7 @@ class SafeCushionBetCreator:
 
         # 1c. Logical Home Double Chance (1X) — exact unaltered BC.Game odd + Majority Expert Gate
         odd_1x = round(bc_odds["dc_1x"], 2)
-        if (ok_1x or bc_odds["home_1x2"] <= 1.95) and dc["p_home_1x"] >= 75.0 and h_recent_l <= 2 and h_win_rate >= a_win_rate + 0.05 and 1.12 <= odd_1x <= 1.56:
+        if (not _lotto_blk_h) and (ok_1x or bc_odds["home_1x2"] <= 1.95) and dc["p_home_1x"] >= 75.0 and h_recent_l <= 2 and h_win_rate >= a_win_rate + 0.05 and 1.12 <= odd_1x <= 1.56:
             cushions.append((
                 dc["p_home_1x"] + buzz_bonus + min(8.0, nf_1x * 1.8),
                 {"home": home, "away": away, "league": lg_short, "kickoff": ko_short, "market_type": "1x2", "selection": f"Double Chance ➔ {home} or Draw (1X)", "line": None, "odds": odd_1x}
@@ -8724,7 +9082,7 @@ class SafeCushionBetCreator:
 
         # 2. Logical Away Double Chance (X2) — exact unaltered BC.Game odd + Majority Expert Gate
         odd_x2 = round(bc_odds["dc_x2"], 2)
-        if (ok_x2 or bc_odds["away_1x2"] <= 1.90) and p_away_x2 >= 74.5 and a_recent_l <= 2 and a_win_rate >= h_win_rate + 0.06 and 1.12 <= odd_x2 <= 1.52:
+        if (not _lotto_blk_a) and (ok_x2 or bc_odds["away_1x2"] <= 1.90) and p_away_x2 >= 74.5 and a_recent_l <= 2 and a_win_rate >= h_win_rate + 0.06 and 1.12 <= odd_x2 <= 1.52:
             cushions.append((
                 p_away_x2 + buzz_bonus + min(8.0, nf_x2 * 1.8),
                 {"home": home, "away": away, "league": lg_short, "kickoff": ko_short, "market_type": "1x2", "selection": f"Double Chance ➔ {away} or Draw (X2)", "line": None, "odds": odd_x2}
@@ -9144,13 +9502,26 @@ class SafeCushionBetCreator:
             if hl_nf is not None and 0 < hl_nf <= 14.5 and is_overnight:
                 fixtures.append(nf)
 
+        eff_ideal_max_h = FORCE_PUBLISH_MAX_HOURS_BEFORE_KICKOFF if force_now else IDEAL_MAX_HOURS_BEFORE_KICKOFF
+        eff_adaptive_max_h = FORCE_PUBLISH_MAX_HOURS_BEFORE_KICKOFF if force_now else ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF
+        # v52.0 Morning Prime-Time Tier-1 Slot Reservation:
+        # Before 12:00 UTC (14:00 Local), if >= 2 evening Tier-1 matches kick off later today (> eff_adaptive_max_h),
+        # reserve at least 2 of the 4 daily Single slots for the afternoon/evening pre-match window!
+        later_t1_cnt = sum(
+            1 for fx in fixtures
+            if not fx.get("is_finished") and not fx.get("is_live")
+            and fx.get("league_slug") in TIER1_PRIORITY_LEAGUE_SLUGS
+            and (fx.get("hours_until_kickoff") or -1.0) > eff_adaptive_max_h
+        )
+        reserve_evening_slots = 2 if ((not force_now) and now_utc.hour < 12 and later_t1_cnt >= 2) else 0
+
         # v48.0 Pre-Fetch Live BC.Game Screen Odds on Top 12 In-Window Fixtures When EU GeoIP Strips Pre-Odds!
         if not main_batch_already_done and BCGameLivePlaywrightEngine.is_available():
             in_win_fxs = [
                 fx for fx in fixtures
                 if not fx.get("is_finished") and not fx.get("is_live")
                 and is_allowed_main_mens_league(fx.get("league_slug", ""), fx.get("league_name", ""), fx.get("home", ""), fx.get("away", ""))
-                and MIN_HOURS_BEFORE_KICKOFF <= (fx.get("hours_until_kickoff") or -1.0) <= ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF
+                and MIN_HOURS_BEFORE_KICKOFF <= (fx.get("hours_until_kickoff") or -1.0) <= eff_adaptive_max_h
             ]
             pre_odds_in_win = sum(1 for fx in in_win_fxs if fx.get("has_live_odds"))
             t1_missing_screen = sum(
@@ -9195,7 +9566,7 @@ class SafeCushionBetCreator:
         for m in fixtures:
             try:
                 single, c_leg = cls.analyze_match_for_single_and_combo_leg(
-                    m, active_date, buzz_teams, learning_state, max_hours_ahead=IDEAL_MAX_HOURS_BEFORE_KICKOFF,
+                    m, active_date, buzz_teams, learning_state, max_hours_ahead=eff_ideal_max_h,
                     strict_channel_quality=True
                 )
             except Exception as fx_exc:
@@ -9211,7 +9582,7 @@ class SafeCushionBetCreator:
             for m in fixtures:
                 try:
                     single, c_leg = cls.analyze_match_for_single_and_combo_leg(
-                        m, active_date, buzz_teams, learning_state, max_hours_ahead=ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF,
+                        m, active_date, buzz_teams, learning_state, max_hours_ahead=eff_adaptive_max_h,
                         strict_channel_quality=True
                     )
                 except Exception as fx_exc2:
@@ -9223,9 +9594,8 @@ class SafeCushionBetCreator:
                     odds_rank = 0 if has_ver_odds else 1
                     paired_candidates.append((1, odds_rank, m.get("hours_until_kickoff") or 99.0, single, c_leg))
 
-        # Pass 3 (v49.0 Full 4-Single Portfolio Completion): When strict Tier-1 finds < 4 Singles, fill remaining slots
-        # using real-odds positive-EV Tier-2 contenders (`>= 1.68` odds, zero synthetic odds, zero corners)!
-        if len(paired_candidates) < MAX_DAILY_SINGLES + 2:
+        # Pass 3 (v52.0 Quality-Gated Contender Scan — Never Forces Weak Sub-2.0% EV Filler):
+        if len(paired_candidates) < MAX_DAILY_SINGLES:
             already_matches_p = {
                 f"{normalize_team_str(p[3].team_home)}_vs_{normalize_team_str(p[3].team_away)}"
                 for p in paired_candidates
@@ -9236,7 +9606,7 @@ class SafeCushionBetCreator:
                     continue
                 try:
                     single, c_leg = cls.analyze_match_for_single_and_combo_leg(
-                        m, active_date, buzz_teams, learning_state, max_hours_ahead=ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF,
+                        m, active_date, buzz_teams, learning_state, max_hours_ahead=eff_adaptive_max_h,
                         strict_channel_quality=True, portfolio_fill_mode=True
                     )
                 except Exception:
@@ -9291,7 +9661,8 @@ class SafeCushionBetCreator:
                 break
 
         if not main_batch_already_done:
-            slots_left = MAX_DAILY_SINGLES - len(existing_singles)
+            eff_daily_cap = max(len(existing_singles), MAX_DAILY_SINGLES - reserve_evening_slots)
+            slots_left = max(0, eff_daily_cap - len(existing_singles))
             # Batch-resolve exact BC.Game direct match URLs AND exact on-screen BC.Game decimal odds across up to 10 finalists!
             cand_pool = top_pairs[: max(8, slots_left * 2 + 2)]
             BCGameDirectLinkResolver.batch_resolve_exact_urls([(p[3].team_home, p[3].team_away, p[3].match_context) for p in cand_pool], force_odds=True)
@@ -9345,8 +9716,8 @@ class SafeCushionBetCreator:
             pool_final = exact_verified_pairs + fallback_pairs
             chosen_final_pairs = pool_final[: max(0, slots_left)]
             top_pairs = chosen_final_pairs
-            in_win_cnt = sum(1 for fx in fixtures if not fx.get("is_finished") and not fx.get("is_live") and MIN_HOURS_BEFORE_KICKOFF <= (fx.get("hours_until_kickoff") or -1) <= ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF)
-            with_odds_cnt = sum(1 for fx in fixtures if not fx.get("is_finished") and not fx.get("is_live") and fx.get("has_live_odds") and MIN_HOURS_BEFORE_KICKOFF <= (fx.get("hours_until_kickoff") or -1) <= ADAPTIVE_MAX_HOURS_BEFORE_KICKOFF)
+            in_win_cnt = sum(1 for fx in fixtures if not fx.get("is_finished") and not fx.get("is_live") and MIN_HOURS_BEFORE_KICKOFF <= (fx.get("hours_until_kickoff") or -1) <= eff_adaptive_max_h)
+            with_odds_cnt = sum(1 for fx in fixtures if not fx.get("is_finished") and not fx.get("is_live") and fx.get("has_live_odds") and MIN_HOURS_BEFORE_KICKOFF <= (fx.get("hours_until_kickoff") or -1) <= eff_adaptive_max_h)
             pw_hits_cnt = sum(1 for p_t in cand_pool if BCGameLivePlaywrightEngine.get_live_match_odds(p_t[3].team_home, p_t[3].team_away))
             cls._last_funnel_diag = {
                 "date": active_date,
@@ -9451,8 +9822,8 @@ class SafeCushionBetCreator:
                 )
                 DailyLedgerManager.upsert_bet(combo_item)
 
-        # 2. OPTIONAL $5 MEGA SAFE-LIST LOTTO (Strictly Today/<=18h Verified BC.Game Board — Zero 48h Future Matches!)
-        if not has_lotto_combo and not DailyLedgerManager.is_locked_in_channel(lotto_lock_key):
+        # 2. OPTIONAL $5 MEGA SAFE-LIST LOTTO (Waits for afternoon pre-match news when evening Tier-1 games are reserved!)
+        if not has_lotto_combo and not DailyLedgerManager.is_locked_in_channel(lotto_lock_key) and (force_now or reserve_evening_slots == 0):
             scored_mega_cushions: List[Tuple[float, Dict[str, Any]]] = []
             seen_mega_matches: Set[str] = set()
 
@@ -14162,7 +14533,7 @@ class TelegramBotClient:
             return []
 
     def background_worker_loop(self):
-        logger.info("Footybett v51.1 Monthly Profit Preserved + EOD-Only Monthly Review + Unified 1-Selection Picks started...")
+        logger.info("Footybett v52.0 Matchday Intelligence (6.5h Timing + Venue Splits + Injuries/XI + Anti-Steam Veto) started...")
         time.sleep(3)
         if not DailyLedgerManager.is_locked_in_channel("clean_bottom_kb_v44_done"):
             try:
@@ -14231,7 +14602,7 @@ class TelegramBotClient:
         watcher_thread = threading.Thread(target=self.background_worker_loop, daemon=True)
         watcher_thread.start()
 
-        logger.info("Bot listener running (v51.1 Nov/Dec Profit Preserved + EOD Monthly Summary + 1-Selection Picks)...")
+        logger.info("Bot listener running (v52.0 Matchday Timing + Playground Splits + Injuries/Lineups + Anti-Steam Veto)...")
         offset = None
 
         while True:
