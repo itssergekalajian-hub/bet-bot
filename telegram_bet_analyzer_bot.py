@@ -5436,14 +5436,14 @@ class ExpertConsensusHub:
         elif espn_aw >= 45.0 and espn_hw <= 27.5:
             combined["away_x2"].add("ESPN Stats")
         if deep_stats.get("has_deep_stats"):
-            tot_gf_avg = float(deep_stats.get("h_gf_avg", 0.0)) + float(deep_stats.get("a_gf_avg", 0.0))
-            tot_ga_avg = float(deep_stats.get("h_ga_avg", 0.0)) + float(deep_stats.get("a_ga_avg", 0.0))
+            tot_gf_avg = float(deep_stats.get("h_gf_avg") or 0.0) + float(deep_stats.get("a_gf_avg") or 0.0)
+            tot_ga_avg = float(deep_stats.get("h_ga_avg") or 0.0) + float(deep_stats.get("a_ga_avg") or 0.0)
             blend_g = 0.55 * tot_gf_avg + 0.45 * tot_ga_avg if tot_ga_avg > 0 else tot_gf_avg
-            if blend_g >= 2.85 or int(deep_stats.get("games_with_3plus_goals", 0)) >= 6:
+            if blend_g >= 2.85 or int(deep_stats.get("games_with_3plus_goals") or 0) >= 6:
                 combined["over_25"].add("ESPN Stats")
-            elif 0 < blend_g <= 2.15 and int(deep_stats.get("high_ceiling_4plus_games", 0)) == 0:
+            elif 0 < blend_g <= 2.15 and int(deep_stats.get("high_ceiling_4plus_games") or 0) == 0:
                 combined["under_25"].add("ESPN Stats")
-            if float(deep_stats.get("btts_recent_rate", 0.0)) >= 0.60 and float(deep_stats.get("h_gf_avg", 0.0)) >= 1.2 and float(deep_stats.get("a_gf_avg", 0.0)) >= 1.1:
+            if float(deep_stats.get("btts_recent_rate") or 0.0) >= 0.60 and float(deep_stats.get("h_gf_avg") or 0.0) >= 1.2 and float(deep_stats.get("a_gf_avg") or 0.0) >= 1.1:
                 combined["btts_yes"].add("ESPN Stats")
 
         # Merge ClubElo Quantitative Feed (with fuzzy club-name matching so "Real Betis" matches "Betis"!)
@@ -7829,15 +7829,15 @@ class SafeCushionBetCreator:
         mkt_p_u25 = 1.0 - mkt_p_o25
 
         # Dixon-Coles statistical probabilities (0..1)
-        dc_h = float(dc.get("p_home_win", 45.0)) / 100.0
-        dc_d = float(dc.get("p_draw", 26.0)) / 100.0
-        dc_a = float(dc.get("p_away_win", 29.0)) / 100.0
-        dc_o25 = float(dc.get("p_over_25", 52.0)) / 100.0
-        dc_u25 = float(dc.get("p_under_25", 48.0)) / 100.0
-        dc_btts = float(dc.get("p_btts_yes", 52.0)) / 100.0
-        lam_tot = max(1.2, float(dc.get("lam_total", 2.55)))
-        lam_h = max(0.4, float(dc.get("lam_h", 1.40)))
-        lam_a = max(0.3, float(dc.get("lam_a", 1.10)))
+        dc_h = float(dc.get("p_home_win") or 45.0) / 100.0
+        dc_d = float(dc.get("p_draw") or 26.0) / 100.0
+        dc_a = float(dc.get("p_away_win") or 29.0) / 100.0
+        dc_o25 = float(dc.get("p_over_25") or 52.0) / 100.0
+        dc_u25 = float(dc.get("p_under_25") or 48.0) / 100.0
+        dc_btts = float(dc.get("p_btts_yes") or 52.0) / 100.0
+        lam_tot = max(1.2, float(dc.get("lam_total") or 2.55))
+        lam_h = max(0.4, float(dc.get("lam_h") or 1.40))
+        lam_a = max(0.3, float(dc.get("lam_a") or 1.10))
 
         # v51.2 Sharp-Anchored Probability & Injury/Cross-League Sanity Cap:
         # Weight 60% de-vigged sharp bookmaker line + 40% Dixon-Coles, and cap raw W-D-L optimism at +7% over market
@@ -8007,10 +8007,10 @@ class SafeCushionBetCreator:
         if apif_pred.get("h_gf_season") and float(apif_pred["h_gf_season"]) > 0 and not deep_stats.get("has_deep_stats"):
             deep_stats = dict(deep_stats)
             deep_stats["has_deep_stats"] = True
-            deep_stats["h_gf_avg"] = float(apif_pred.get("h_gf_season", 0.0))
-            deep_stats["h_ga_avg"] = float(apif_pred.get("h_ga_season", 0.0))
-            deep_stats["a_gf_avg"] = float(apif_pred.get("a_gf_season", 0.0))
-            deep_stats["a_ga_avg"] = float(apif_pred.get("a_ga_season", 0.0))
+            deep_stats["h_gf_avg"] = float(apif_pred.get("h_gf_season") or 0.0)
+            deep_stats["h_ga_avg"] = float(apif_pred.get("h_ga_season") or 0.0)
+            deep_stats["a_gf_avg"] = float(apif_pred.get("a_gf_season") or 0.0)
+            deep_stats["a_ga_avg"] = float(apif_pred.get("a_ga_season") or 0.0)
 
         # v46.2 Backfill Pickcenter Odds, Season Records & Last-5 Form from ESPN `/summary` (`deep_stats`)!
         pc_od_map = deep_stats.get("pickcenter_odds") or {}
@@ -8745,8 +8745,8 @@ class SafeCushionBetCreator:
         # v36.0 US Avellino 4-1 Lesson: NEVER bet Under 2.5 blind without verified match-ceiling stats AND >= 2 expert votes!
         ok_m9, n_f9, _, c_bon9, c_tag9 = ExpertConsensusHub.evaluate_market_consensus(ballot, "under_25", strict_channel_mode=strict_channel_quality)
         has_ver_ceiling = bool(deep_stats.get("has_deep_stats"))
-        max_rg = int(deep_stats.get("max_recent_match_goals", 99) if has_ver_ceiling else 99)
-        c_4p = int(deep_stats.get("high_ceiling_4plus_games", 99) if has_ver_ceiling else 99)
+        max_rg = int((deep_stats.get("max_recent_match_goals") if deep_stats.get("max_recent_match_goals") is not None else 99) if has_ver_ceiling else 99)
+        c_4p = int((deep_stats.get("high_ceiling_4plus_games") if deep_stats.get("high_ceiling_4plus_games") is not None else 99) if has_ver_ceiling else 99)
         if (
             ok_m9
             and n_f9 >= 2
@@ -9107,8 +9107,8 @@ class SafeCushionBetCreator:
 
         # 4. Logical Under 3.5 Goals ONLY when deep_st is verified AND >= 2 experts back Under (blocks Avellino 4-1 traps!)
         has_ver_st = bool(deep_st.get("has_deep_stats"))
-        max_rg = int(deep_st.get("max_recent_match_goals", 99) if has_ver_st else 99)
-        c_4p = int(deep_st.get("high_ceiling_4plus_games", 99) if has_ver_st else 99)
+        max_rg = int((deep_st.get("max_recent_match_goals") if deep_st.get("max_recent_match_goals") is not None else 99) if has_ver_st else 99)
+        c_4p = int((deep_st.get("high_ceiling_4plus_games") if deep_st.get("high_ceiling_4plus_games") is not None else 99) if has_ver_st else 99)
         odd_u35 = round(bc_odds["under_35"], 2)
         if (
             has_ver_st
@@ -9275,9 +9275,7 @@ class SafeCushionBetCreator:
                     matched_real = True
                 if not matched_real and has_screen:
                     return False
-                it_v.alt_bcgame_line = BankrollStakeSizer.build_guaranteed_safe_alt_line(
-                    it_v.selection, it_v.market_type, h_bc, a_bc, odds_source, it_v.odds
-                )
+                it_v.alt_bcgame_line = ""
                 return True
             # Check exact existence of 2-way Handicap `-1.5` / `-1.0` first; if absent on BC.Game, pivot to `3-way handicap (0:1)` or `Handicap (Asian) (-1.25)`!
             if "0:1" in sel_l and _exists("eh_home_0_1"):
@@ -9378,9 +9376,7 @@ class SafeCushionBetCreator:
         if not matched_real and has_screen:
             return False
 
-        it_v.alt_bcgame_line = BankrollStakeSizer.build_guaranteed_safe_alt_line(
-            it_v.selection, it_v.market_type, h_bc, a_bc, odds_source, it_v.odds
-        )
+        it_v.alt_bcgame_line = ""
         return True
 
     @classmethod
@@ -9443,7 +9439,7 @@ class SafeCushionBetCreator:
             deduped.append(lg_copy)
 
         # Drop ultra-low `< 1.18` filler legs if at least 4 solid `>= 1.18` legs remain!
-        solid_odds_legs = [x for x in deduped if float(x.get("odds", 1.25)) >= min_leg_odds]
+        solid_odds_legs = [x for x in deduped if float(x.get("odds") or 1.25) >= min_leg_odds]
         if len(solid_odds_legs) >= 4:
             deduped = solid_odds_legs
 
@@ -9451,14 +9447,14 @@ class SafeCushionBetCreator:
         if prefer_exact_urls:
             exact_only = [
                 x for x in deduped
-                if BCGameDirectLinkResolver.is_valid_direct_match_url(str(x.get("bcgame_url", "")), str(x.get("home", "")), str(x.get("away", "")))
+                if BCGameDirectLinkResolver.is_valid_direct_match_url(str(x.get("bcgame_url") or ""), str(x.get("home") or ""), str(x.get("away") or ""))
             ]
             if len(exact_only) >= 5:
                 deduped = exact_only
 
         prod = 1.0
         for x in deduped:
-            x["odds"] = round(float(x.get("odds", 1.25)), 2)
+            x["odds"] = round(float(x.get("odds") or 1.25), 2)
             prod *= x["odds"]
         return deduped, round(prod, 2)
 
@@ -9630,7 +9626,7 @@ class SafeCushionBetCreator:
         if len(verified_only) >= MAX_DAILY_SINGLES:
             paired_candidates = verified_only
 
-        paired_candidates.sort(key=lambda item: (item[0], item[1], -item[3].edge_ev, item[2]))
+        paired_candidates.sort(key=lambda item: (item[0], item[1], -float(item[3].edge_ev or 0.0), float(item[2] if item[2] is not None else 99.0)))
         top_pairs = []
         corners_count = 0
         under_count = 0
@@ -9745,7 +9741,7 @@ class SafeCushionBetCreator:
                 DailyLedgerManager.upsert_bet(single)
 
         updated_existing = DailyLedgerManager.load_active_date_items()
-        current_singles = sorted([i for i in updated_existing if not i.is_combo], key=lambda x: -x.model_prob)
+        current_singles = sorted([i for i in updated_existing if not i.is_combo], key=lambda x: -float(x.model_prob or 0.0))
         has_safe_combo = any(i.is_combo and not i.is_lotto_combo for i in updated_existing)
         has_lotto_combo = any(i.is_lotto_combo or i.market_type == "lotto_parlay" for i in updated_existing)
 
@@ -9756,7 +9752,7 @@ class SafeCushionBetCreator:
             for s in current_singles[:3]:
                 if s.bet_key in matched_legs_by_key:
                     lg_c = dict(matched_legs_by_key[s.bet_key])
-                    lg_c["odds"] = round(float(lg_c.get("odds", 1.24)), 2)
+                    lg_c["odds"] = round(float(lg_c.get("odds") or 1.24), 2)
                     combo_legs_pool.append(lg_c)
                 else:
                     m_ao = re.search(r"@\s*(\d+\.\d+)", s.alt_bcgame_line or "")
@@ -9787,7 +9783,7 @@ class SafeCushionBetCreator:
 
             if len(combo_legs_pool) >= 2:
                 chosen_safe = combo_legs_pool[:2]
-                combined_odds = round(float(chosen_safe[0]["odds"]) * float(chosen_safe[1]["odds"]), 2)
+                combined_odds = round(float(chosen_safe[0].get("odds") or 1.24) * float(chosen_safe[1].get("odds") or 1.24), 2)
                 for lg_item in chosen_safe:
                     lg_item["bcgame_url"] = BCGameDirectLinkResolver.resolve_match_url(
                         lg_item.get("home", ""),
@@ -9844,7 +9840,7 @@ class SafeCushionBetCreator:
                     continue
                 if s.bet_key in matched_legs_map:
                     lg_c = dict(matched_legs_map[s.bet_key])
-                    lg_c["odds"] = round(float(lg_c.get("odds", 1.24)), 2)
+                    lg_c["odds"] = round(float(lg_c.get("odds") or 1.24), 2)
                     seen_mega_matches.add(mk)
                     scored_mega_cushions.append((95.0, lg_c))
                 else:
@@ -9865,23 +9861,30 @@ class SafeCushionBetCreator:
                         "market_type": mkt_l_c, "selection": sel_l_c, "line": ln_l_c, "odds": alt_od_l
                     }))
 
-            # First pass: strictly verified bookmaker matches kicking off within <= 18h
+            # First pass: strictly verified bookmaker matches kicking off within <= 14.5h
             for m in fixtures:
-                mk = f"{normalize_team_str(m['home'])}_vs_{normalize_team_str(m['away'])}"
+                mk = f"{normalize_team_str(m.get('home', ''))}_vs_{normalize_team_str(m.get('away', ''))}"
                 if mk in seen_mega_matches:
                     continue
-                res_cush = cls.build_logical_mega_cushion_leg_for_match(m, active_date, buzz_teams, require_verified_bookie=True)
+                try:
+                    res_cush = cls.build_logical_mega_cushion_leg_for_match(m, active_date, buzz_teams, require_verified_bookie=True)
+                except Exception as l_exc1:
+                    logger.warning("Skipped lotto leg %s vs %s: %s", m.get("home"), m.get("away"), l_exc1)
+                    continue
                 if res_cush:
                     seen_mega_matches.add(mk)
                     scored_mega_cushions.append(res_cush)
 
-            # Fallback ONLY if external odds APIs are completely unreachable (still strictly <= 18h!)
+            # Fallback ONLY if external odds APIs are completely unreachable (still strictly <= 14.5h!)
             if len(scored_mega_cushions) < 4:
                 for m in fixtures:
-                    mk = f"{normalize_team_str(m['home'])}_vs_{normalize_team_str(m['away'])}"
+                    mk = f"{normalize_team_str(m.get('home', ''))}_vs_{normalize_team_str(m.get('away', ''))}"
                     if mk in seen_mega_matches:
                         continue
-                    res_cush = cls.build_logical_mega_cushion_leg_for_match(m, active_date, buzz_teams, require_verified_bookie=False)
+                    try:
+                        res_cush = cls.build_logical_mega_cushion_leg_for_match(m, active_date, buzz_teams, require_verified_bookie=False)
+                    except Exception:
+                        continue
                     if res_cush:
                         seen_mega_matches.add(mk)
                         scored_mega_cushions.append(res_cush)
@@ -9901,7 +9904,7 @@ class SafeCushionBetCreator:
                     for ex in lotto_legs
                 ):
                     continue
-                leg_od = round(float(c_leg.get("odds", 1.24)), 2)
+                leg_od = round(float(c_leg.get("odds") or 1.24), 2)
                 sel_c_low = str(c_leg.get("selection", "")).lower()
                 max_leg_cap = 1.58 if ("double chance" in sel_c_low or "over 1.5" in sel_c_low) else 1.54
                 if leg_od < 1.12 or leg_od > max_leg_cap:
@@ -9924,7 +9927,7 @@ class SafeCushionBetCreator:
                         existing_url=str(lg_l.get("bcgame_url", "")),
                         allow_network=True
                     )
-                eff_min_lotto_leg = 1.18 if sum(1 for x in lotto_legs if float(x.get("odds", 1.2)) >= 1.18) >= 4 else 1.12
+                eff_min_lotto_leg = 1.18 if sum(1 for x in lotto_legs if float(x.get("odds") or 1.2) >= 1.18) >= 4 else 1.12
                 lotto_legs, lotto_odds = cls.clean_and_deduplicate_lotto_legs(lotto_legs, min_leg_odds=eff_min_lotto_leg, prefer_exact_urls=True)
                 lotto_odds = round(lotto_odds, 2)
                 lotto_desc = f"{len(lotto_legs)}-Leg Logical Safe-Cushion Mega List ({lotto_odds:.2f}x)"
@@ -10439,8 +10442,6 @@ class BetSlipCardFormatter:
                 prof = (s.odds - 1.0) * r_usd
                 lines.append(f"{idx}. [{st_icon}{sc}] {s.team_home} vs {s.team_away}{ko}")
                 lines.append(f"   🎯 {s.selection} (@ {s.odds:.2f} ➔ +${prof:.2f})")
-                if s.alt_bcgame_line:
-                    lines.append(f"   🛡️ Safe Alt: {s.alt_bcgame_line.split('➔')[0].strip() if '(' in s.alt_bcgame_line else s.alt_bcgame_line}")
         else:
             lines.append("• Scanning all-day fixtures (09:00–23:59 Local) — early, afternoon & evening +EV picks post automatically once verified.")
 
@@ -10457,12 +10458,15 @@ class BetSlipCardFormatter:
 
         d_dlr = d_net_r * r_usd
         d_dlr_s = f"+${d_dlr:.2f}" if d_dlr >= 0 else f"-${abs(d_dlr):.2f}"
-        tot_dlr = net_all_r * r_usd
+        md_cur = cls.get_monthly_summary_details()
+        tot_dlr = md_cur["net_usd"]
         tot_dlr_s = f"+${tot_dlr:.2f}" if tot_dlr >= 0 else f"-${abs(tot_dlr):.2f}"
+        mp_s = f"-{md_cur['push']}R" if md_cur["push"] > 0 else ""
         lines.extend([
             "────────────────────",
-            f"📊 Today : {d_won}W" + (f"-{d_push}R" if d_push else "") + f"-{d_lost}L ({d_open} Open) | {d_dlr_s}",
-            f"📈 Total : {won_all}W-{lost_all}L ({wr_all:.1f}%) | {tot_dlr_s}",
+            f"📊 Today      : {d_won}W" + (f"-{d_push}R" if d_push else "") + f"-{d_lost}L ({d_open} Open) | {d_dlr_s}",
+            f"📈 {md_cur['month_short']} Record : {md_cur['won']}W{mp_s}-{md_cur['lost']}L ({md_cur['wr']:.1f}%) | {tot_dlr_s}",
+            f"🏦 {md_cur['month_short']} Bank   : ${md_cur['bankroll_usd']:,.2f} ($1,000.00 Start)",
             "💡 Use Menu ➔ /pnl for full scraped ROI or /fix to edit channel posts."
         ])
         return "\n".join(lines)
@@ -14733,7 +14737,7 @@ class TelegramBotClient:
             return []
 
     def background_worker_loop(self):
-        logger.info("Footybett v52.1 Matchday Intelligence + Live Dec-11 In-Place Channel Upgrade started...")
+        logger.info("Footybett v52.2 Matchday Intelligence + Null-Safe /recheck + Clean 1-Pick DM View started...")
         time.sleep(3)
         if not DailyLedgerManager.is_locked_in_channel("clean_bottom_kb_v44_done"):
             try:
@@ -14806,7 +14810,7 @@ class TelegramBotClient:
         watcher_thread = threading.Thread(target=self.background_worker_loop, daemon=True)
         watcher_thread.start()
 
-        logger.info("Bot listener running (v52.1 Matchday Timing + In-Place Channel Re-Auditor + Saudi URL Fix)...")
+        logger.info("Bot listener running (v52.2 Matchday Timing + Null-Safe /recheck + Clean 1-Pick DM View)...")
         offset = None
 
         while True:
