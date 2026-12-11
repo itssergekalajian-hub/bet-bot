@@ -102,6 +102,7 @@ BCGAME_LEAGUE_BOARD_URLS: Dict[str, str] = {
     "ger.2": "https://bc.game/sports/soccer/germany/2-bundesliga",
     "fra.2": "https://bc.game/sports/soccer/france/ligue-2",
     "bel.1": "https://bc.game/sports/soccer/belgium/pro-league",
+    "ksa.1": "https://bc.game/sports/soccer/saudi-arabia/saudi-pro-league",
     "sco.1": "https://bc.game/sports/soccer/scotland/premiership",
     "aut.1": "https://bc.game/sports/soccer/austria/bundesliga",
     "sui.1": "https://bc.game/sports/soccer/switzerland/super-league",
@@ -214,7 +215,7 @@ BCGAME_VERIFIED_MENS_LEAGUES: List[Tuple[str, str]] = [
     ("conmebol.sudamericana", "CONMEBOL Sudamericana"),
     ("afc.champions", "AFC Champions League Elite"),
     ("caf.champions", "CAF Champions League"),
-    ("ksa.1", "Saudi Arabia - Pro League"),
+    ("ksa.1", "Saudi Arabia - Saudi Pro League"),
 ]
 
 ALLOWED_MAIN_MENS_LEAGUE_SLUGS: Set[str] = {slug for slug, _ in BCGAME_VERIFIED_MENS_LEAGUES}
@@ -2001,6 +2002,8 @@ class BCGameDirectLinkResolver:
             return BCGAME_LEAGUE_BOARD_URLS["ita.2"]
         if "mls" in raw or "major league soccer" in raw or "usa -" in raw:
             return BCGAME_LEAGUE_BOARD_URLS["usa.1"]
+        if "saudi" in raw or "ksa" in raw or "roshn" in raw:
+            return BCGAME_LEAGUE_BOARD_URLS["ksa.1"]
         if "pro league" in raw or "belgium" in raw or "jupiler" in raw:
             return BCGAME_LEAGUE_BOARD_URLS["bel.1"]
         if "ligue 2" in raw:
@@ -2113,8 +2116,12 @@ class BCGameDirectLinkResolver:
         cache = cls._get_cache()
         now_ts = int(time.time())
         cached_entry = cache.get(key)
+        _eff_lg_ctx = league_context
+        if "pro league" in str(_eff_lg_ctx or "").lower() and "belg" not in str(_eff_lg_ctx or "").lower():
+            if re.match(r"^al[\s\-]", h_bc.lower()) or re.match(r"^al[\s\-]", a_bc.lower()):
+                _eff_lg_ctx = "Saudi Pro League"
         if isinstance(cached_entry, dict) and not allow_network:
-            return cls.resolve_league_board_url(league_context)
+            return cls.resolve_league_board_url(_eff_lg_ctx)
 
         # 1. Check live `betting.bc.game` portal cache & detail page
         try:
@@ -2166,7 +2173,7 @@ class BCGameDirectLinkResolver:
                 cache[key] = {"url": "", "ts": now_ts, "direct": False}
                 cls._save_cache()
 
-        return cls.resolve_league_board_url(league_context)
+        return cls.resolve_league_board_url(_eff_lg_ctx)
 
 def shift_date_str(date_str: str, delta_days: int) -> str:
     try:
@@ -7869,8 +7876,8 @@ class SafeCushionBetCreator:
             p3_exact = (lam_tot ** 3) * p0_g / 6.0
             pois_o25 = max(0.15, 1.0 - p0_g - p1_g - p2_exact)
             if "over 2.0" in sel_l or (line == 2.0 and "over" in sel_l):
-                p_win = max(p_o25, 0.75 * pois_o25 + 0.25 * mkt_p_o25)
-                p_push = p2_exact
+                p_win = p_o25
+                p_push = min(0.32, p2_exact * (p_u25 / max(0.15, 1.0 - pois_o25)))
             elif "over 2.5" in sel_l or (line == 2.5 and "over" in sel_l):
                 p_win = p_o25
                 p_push = 0.0
@@ -8159,9 +8166,9 @@ class SafeCushionBetCreator:
             a_loss_rate = 0.55 * a_v_lr + 0.45 * a_loss_rate
             if a_v_wr < 0.34 or a_v_lr >= 0.55:
                 away_playground_veto = True
-        if len(h_vform) >= 3 and h_vform[-3:] == "LLL":
+        if len(h_vform) >= 3 and ("W" not in h_vform[-3:]):
             home_playground_veto = True
-        if len(a_vform) >= 3 and a_vform[-3:] == "LLL":
+        if len(a_vform) >= 3 and ("W" not in a_vform[-3:]):
             away_playground_veto = True
         if float(deep_stats.get("h_venue_ga_avg") or 0.0) >= 1.85:
             home_playground_veto = True
@@ -8684,6 +8691,7 @@ class SafeCushionBetCreator:
             ok_m8
             and not severe_weather_veto_over
             and bc_odds.get("avail_over_20", 0.0) > 0.0
+            and bc_odds["over_25"] <= bc_odds["under_25"] + 0.10
             and MIN_SINGLE_ODDS <= bc_odds["over_20"] <= 1.98
             and not has_btts_no_signal
             and not away_weak_attack
@@ -8826,7 +8834,7 @@ class SafeCushionBetCreator:
                     cand_item.rationale = f"{_pk_team_c} (-1.0) cashes on a 2+ goal win and refunds 100% of stake on a 1-goal win."
                     raw_sc += 3.5
             elif (cand_item.market_type == "goals_over_under" and "over 2.5" in _sel_low_c) or cand_item.market_type == "btts":
-                if (dc["lam_total"] < 3.05 or combined_draws >= 2 or n_src_est < 4) and float(bc_odds.get("avail_over_20") or 0.0) > 0 and MIN_SINGLE_ODDS <= float(bc_odds.get("over_20") or 0.0) <= 1.85:
+                if (dc["lam_total"] < 3.05 or combined_draws >= 2 or n_src_est < 4) and float(bc_odds.get("avail_over_20") or 0.0) > 0 and bc_odds["over_25"] <= bc_odds["under_25"] + 0.10 and MIN_SINGLE_ODDS <= float(bc_odds.get("over_20") or 0.0) <= 1.85:
                     cand_item.market_type = "goals_over_under"
                     cand_item.selection = "Main Tab ➔ Total ➔ Over 2.0"
                     cand_item.line = 2.0
@@ -14137,6 +14145,198 @@ class TelegramBotClient:
             )
             DailyLedgerManager.mark_locked_in_channel("v51_0_nov_closeout_and_dec_honest_done")
 
+    def refresh_today_unstarted_channel_slate_inplace(self, target_date: Optional[str] = None) -> str:
+        """
+        v52.1 Live Pre-Kickoff In-Place Channel Re-Auditor & Editor:
+        Re-evaluates all UNSTARTED (`NS` / `PENDING`, `kickoff > now + 5m`) items posted earlier today on `@Footybett`
+        using the full `v52.1` Matchday Intelligence Engine (Zero-Winless Road/Home Splits, Injuries/Lineups,
+        Anti-Steam Veto, Under-Favored Over-2.0 Block, and Saudi Pro League URL Fix) and EDITS the live `@Footybett`
+        cards IN-PLACE (`edit_message`, zero repost spam!).
+        """
+        with self.channel_publish_lock:
+            try:
+                ChannelHistoryCleaner.reconcile_recent_channel_posts_into_ledger(days_back=2, force=True)
+            except Exception as rec_e:
+                logger.warning("v52.1 pre-refresh reconcile warning: %s", rec_e)
+
+            active_d = target_date or DailyLedgerManager.get_active_date_str()
+            now_ep = datetime.datetime.now(datetime.timezone.utc).timestamp()
+            all_items = DailyLedgerManager.load_all_history_items()
+            backup_items = {k: LedgerBetItem(**asdict(v)) for k, v in all_items.items()}
+            backup_locks = set(load_json_set(PUBLISHED_LOCKS_FILE))
+
+            today_entries = [(fk, it) for fk, it in all_items.items() if it.date_str == active_d and it.is_approved]
+            if not today_entries:
+                return f"ℹ️ No active ledger items on {active_d} to refresh."
+
+            def _is_unstarted_single(it_s: LedgerBetItem) -> bool:
+                if it_s.settlement != "PENDING":
+                    return False
+                st_u = str(it_s.match_status or "").upper()
+                if st_u.startswith("LIVE") or st_u.startswith("FT"):
+                    return False
+                ko_e = float(getattr(it_s, "kickoff_epoch", 0.0) or 0.0)
+                if ko_e <= 0 and it_s.kickoff_str:
+                    ko_e = LiveSportsbookAndStatsAPI._parse_utc_epoch_from_kickoff_text(it_s.date_str, it_s.kickoff_str)
+                if ko_e > 0 and ko_e <= (now_ep + 300.0):
+                    return False
+                return True
+
+            old_singles_all = sorted(
+                [(fk, it) for fk, it in today_entries if not it.is_combo and not it.is_lotto_combo],
+                key=lambda kv: int(getattr(kv[1], "channel_message_id", 0) or 999999999),
+            )
+            unstarted_singles = [(fk, it) for fk, it in old_singles_all if _is_unstarted_single(it)]
+            started_single_fks = {fk for fk, it in old_singles_all if not _is_unstarted_single(it)}
+            started_singles_cnt = len(started_single_fks)
+            old_combos = [(fk, it) for fk, it in today_entries if it.is_combo and not (it.is_lotto_combo or it.market_type == "lotto_parlay")]
+            old_lottos = [(fk, it) for fk, it in today_entries if it.is_lotto_combo or it.market_type == "lotto_parlay"]
+
+            if not unstarted_singles and not old_lottos:
+                return f"ℹ️ All {len(old_singles_all)} Single(s) on {active_d} have already kicked off."
+
+            reusable_single_mids = [
+                int(getattr(it, "channel_message_id", 0) or 0)
+                for _, it in unstarted_singles
+                if int(getattr(it, "channel_message_id", 0) or 0) > 1
+            ]
+            old_combo_mid = int(getattr(old_combos[0][1], "channel_message_id", 0) or 0) if (old_combos and started_singles_cnt == 0) else 0
+            old_lotto_mid = int(getattr(old_lottos[0][1], "channel_message_id", 0) or 0) if old_lottos else 0
+
+            # Clear unstarted today items & their `pick:` locks BEFORE regeneration so same-bet_key keepers aren't skipped!
+            old_fks_cleared: List[str] = []
+            for fk_u, _ in unstarted_singles:
+                all_items.pop(fk_u, None)
+                old_fks_cleared.append(fk_u)
+            if started_singles_cnt == 0:
+                for fk_c, _ in old_combos:
+                    all_items.pop(fk_c, None)
+                    old_fks_cleared.append(fk_c)
+            for fk_l, _ in old_lottos:
+                all_items.pop(fk_l, None)
+                old_fks_cleared.append(fk_l)
+
+            for fk_clr in old_fks_cleared:
+                DailyLedgerManager.unlock_in_channel(f"pick:{fk_clr}")
+                DailyLedgerManager.unlock_in_channel(f"pick_v26:{fk_clr}")
+            DailyLedgerManager.save_all_items(all_items)
+            DailyLedgerManager.unlock_in_channel(f"daily_batch_locked_v26:{active_d}")
+            DailyLedgerManager.unlock_in_channel(f"daily_lotto_locked_v32:{active_d}")
+
+            try:
+                SafeCushionBetCreator.generate_slate_and_combo_for_active_date(force_now=True)
+            except Exception as gen_exc:
+                DailyLedgerManager.save_all_items(backup_items)
+                save_json_set(PUBLISHED_LOCKS_FILE, backup_locks)
+                logger.error("v52.1 slate regeneration failed, restored backup: %s", gen_exc)
+                return f"❌ Regeneration error ({gen_exc}); kept existing posts untouched."
+
+            refreshed_all = DailyLedgerManager.load_all_history_items()
+            new_today = [(fk, it) for fk, it in refreshed_all.items() if it.date_str == active_d and it.is_approved]
+            new_unpub_singles = [
+                (fk, it) for fk, it in new_today
+                if (not it.is_combo and not it.is_lotto_combo) and (fk not in started_single_fks)
+            ]
+            new_combos = [
+                (fk, it) for fk, it in new_today
+                if it.is_combo and not (it.is_lotto_combo or it.market_type == "lotto_parlay") and (started_singles_cnt == 0)
+            ]
+            new_lottos = [
+                (fk, it) for fk, it in new_today
+                if (it.is_lotto_combo or it.market_type == "lotto_parlay")
+            ]
+
+            if not new_unpub_singles and unstarted_singles:
+                # Network/feed temporarily empty -> restore backup + locks safely so zero posts are lost!
+                DailyLedgerManager.save_all_items(backup_items)
+                save_json_set(PUBLISHED_LOCKS_FILE, backup_locks)
+                return "⚠️ Live feed returned 0 replacement Singles right now — kept existing posts untouched."
+
+            edited_singles = 0
+            deleted_extra = 0
+            for idx_s, (fk_ns, it_ns) in enumerate(new_unpub_singles):
+                pick_num = started_singles_cnt + idx_s + 1
+                if idx_s < len(reusable_single_mids):
+                    mid_reuse = reusable_single_mids[idx_s]
+                    card_s = BetSlipCardFormatter.format_open_bet_card(it_ns, pick_number=pick_num)
+                    ok_es, _ = self.edit_message(PUBLISH_CHANNEL_ID, mid_reuse, card_s)
+                    it_ns.channel_message_id = mid_reuse
+                    it_ns.published_to_channel = True
+                    it_ns.published_at_epoch = time.time()
+                    DailyLedgerManager.mark_locked_in_channel(f"pick:{fk_ns}")
+                    DailyLedgerManager.mark_locked_in_channel(f"pick_v26:{fk_ns}")
+                    if ok_es:
+                        edited_singles += 1
+                    time.sleep(0.5)
+
+            # Delete any leftover morning trap card(s) if v52.1 approved fewer than 4 Singles
+            for extra_mid in reusable_single_mids[len(new_unpub_singles):]:
+                if extra_mid > 1:
+                    DailyLedgerManager.mark_locked_in_channel(f"purged_msg:{extra_mid}")
+                    ok_del, _ = self.delete_message(PUBLISH_CHANNEL_ID, extra_mid)
+                    if ok_del:
+                        deleted_extra += 1
+                    time.sleep(0.4)
+
+            edited_combo = 0
+            if old_combo_mid > 1:
+                if new_combos:
+                    fk_nc, it_nc = new_combos[0]
+                    ok_ec, _ = self.edit_message(PUBLISH_CHANNEL_ID, old_combo_mid, BetSlipCardFormatter.format_open_bet_card(it_nc))
+                    it_nc.channel_message_id = old_combo_mid
+                    it_nc.published_to_channel = True
+                    it_nc.published_at_epoch = time.time()
+                    DailyLedgerManager.mark_locked_in_channel(f"pick:{fk_nc}")
+                    if ok_ec:
+                        edited_combo = 1
+                    time.sleep(0.5)
+                else:
+                    DailyLedgerManager.mark_locked_in_channel(f"purged_msg:{old_combo_mid}")
+                    self.delete_message(PUBLISH_CHANNEL_ID, old_combo_mid)
+
+            edited_lotto = 0
+            if old_lotto_mid > 1 and new_lottos:
+                fk_nl, it_nl = new_lottos[0]
+                # Ensure zero `belgium/pro-league` links remain on any Saudi `Al ...` leg!
+                for lg_i in (it_nl.combo_legs or []):
+                    u_i = str(lg_i.get("bcgame_url") or "")
+                    if "belgium/pro-league" in u_i and (
+                        re.match(r"^al[\s\-]", str(lg_i.get("home") or "").lower())
+                        or re.match(r"^al[\s\-]", str(lg_i.get("away") or "").lower())
+                    ):
+                        lg_i["league"] = "Saudi Pro League"
+                        lg_i["bcgame_url"] = BCGameDirectLinkResolver.resolve_match_url(
+                            str(lg_i.get("home") or ""), str(lg_i.get("away") or ""), "Saudi Pro League", allow_network=True
+                        )
+                ok_el, _ = self.edit_message(PUBLISH_CHANNEL_ID, old_lotto_mid, BetSlipCardFormatter.format_open_bet_card(it_nl))
+                it_nl.channel_message_id = old_lotto_mid
+                it_nl.published_to_channel = True
+                it_nl.published_at_epoch = time.time()
+                DailyLedgerManager.mark_locked_in_channel(f"pick:{fk_nl}")
+                DailyLedgerManager.mark_locked_in_channel(f"daily_lotto_locked_v32:{active_d}")
+                if ok_el:
+                    edited_lotto = 1
+
+            DailyLedgerManager.mark_locked_in_channel(f"daily_batch_locked_v26:{active_d}")
+            DailyLedgerManager.save_all_items(refreshed_all)
+            msg_sum = (
+                f"✅ v52.1 In-Place Channel Upgrade ({active_d}): edited {edited_singles} Single(s), "
+                f"removed {deleted_extra} weak trap(s), edited Combo={edited_combo}, edited Lotto={edited_lotto}!"
+            )
+            logger.info(msg_sum)
+            return msg_sum
+
+    def run_one_time_v52_1_dec11_live_inplace_upgrade(self) -> None:
+        if DailyLedgerManager.is_locked_in_channel("v52_1_dec11_live_inplace_upgrade_done"):
+            return
+        active_d = DailyLedgerManager.get_active_date_str()
+        if active_d != "2026-12-11":
+            DailyLedgerManager.mark_locked_in_channel("v52_1_dec11_live_inplace_upgrade_done")
+            return
+        res = self.refresh_today_unstarted_channel_slate_inplace(target_date="2026-12-11")
+        if res.startswith("✅") or "already kicked off" in res or "No active ledger" in res:
+            DailyLedgerManager.mark_locked_in_channel("v52_1_dec11_live_inplace_upgrade_done")
+
     def run_one_time_v50_4_dec4_main_league_refresh(self) -> None:
         """
         v50.4 One-Time Pre-Kickoff Upgrade (runs strictly ONCE):
@@ -14533,7 +14733,7 @@ class TelegramBotClient:
             return []
 
     def background_worker_loop(self):
-        logger.info("Footybett v52.0 Matchday Intelligence (6.5h Timing + Venue Splits + Injuries/XI + Anti-Steam Veto) started...")
+        logger.info("Footybett v52.1 Matchday Intelligence + Live Dec-11 In-Place Channel Upgrade started...")
         time.sleep(3)
         if not DailyLedgerManager.is_locked_in_channel("clean_bottom_kb_v44_done"):
             try:
@@ -14569,6 +14769,10 @@ class TelegramBotClient:
             self.run_one_time_v51_1_cleanup_morning_audit_and_restore_dec1_5()
         except Exception as v511_err:
             logger.error("v51.1 cleanup / dec1-5 restore error: %s", v511_err)
+        try:
+            self.run_one_time_v52_1_dec11_live_inplace_upgrade()
+        except Exception as v521_err:
+            logger.error("v52.1 dec11 live in-place upgrade error: %s", v521_err)
         while True:
             try:
                 self.sync_and_publish_to_footybett()
@@ -14602,7 +14806,7 @@ class TelegramBotClient:
         watcher_thread = threading.Thread(target=self.background_worker_loop, daemon=True)
         watcher_thread.start()
 
-        logger.info("Bot listener running (v52.0 Matchday Timing + Playground Splits + Injuries/Lineups + Anti-Steam Veto)...")
+        logger.info("Bot listener running (v52.1 Matchday Timing + In-Place Channel Re-Auditor + Saudi URL Fix)...")
         offset = None
 
         while True:
@@ -14791,6 +14995,21 @@ class TelegramBotClient:
                         f"{ch_list_str}\n\n"
                         f"➕ To add a channel: send ⟦CODE⟧/addchannel @channelname⟦/CODE⟧ or paste a ⟦CODE⟧t.me/...⟦/CODE⟧ link."
                     )
+                    continue
+
+                # 1.9 Handle /recheck or /refreshslate (Admin In-Place Live Audit & Edit of Today's Unstarted Posts!)
+                if low_t in ["/recheck", "/refreshslate", "/upgrade"]:
+                    if not self.is_channel_admin(from_user_id):
+                        self.send_message(chat_id, "🔒 Slate editing is restricted to verified @Footybett administrators.")
+                        continue
+                    def handle_recheck_cmd(cid):
+                        smid = self.send_message(cid, "🔄 Re-auditing today's unstarted @Footybett posts with v52.1 Matchday Intelligence & editing in-place...")
+                        rep_rc = self.refresh_today_unstarted_channel_slate_inplace()
+                        summary_rc = BetSlipCardFormatter.format_clean_today_and_total()
+                        out_rc = f"{rep_rc}\n\n{summary_rc}"
+                        if not (smid and isinstance(cid, int) and cid > 0 and self.edit_dm_message(cid, smid, out_rc)):
+                            self.send_message(cid, out_rc)
+                    threading.Thread(target=handle_recheck_cmd, args=[chat_id], daemon=True).start()
                     continue
 
                 # 2.0 Handle /publish or /postnow (Admin On-Demand Slate Builder & Channel Publisher)
